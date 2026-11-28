@@ -161,9 +161,9 @@ PER_MAX_IS_WEIGHT = 5.0     # IS 权重上限
 # 充电只是辅助手段 (满足能量约束), 不出现在奖励中.
 # UAV 不充电 → 早死 → 少赚 ρ → 充电动机自然涌现.
 # ============================================================
-REWARD_BATTERY_PENALTY = 1.0  # 低电量惩罚权重 (按 M/K 与归一化缺口缩放)
+REWARD_BATTERY_PENALTY = 5.0  # 15 用户时的二次低电量惩罚权重
 BATTERY_LOW_THRESHOLD = 0.3   # 低电量阈值 (30%)
-REWARD_SHIELD_PENALTY = 0.15  # 护盾干预惩罚权重 (按 M 缩放)
+REWARD_SHIELD_PENALTY = 0.0   # 可选的护盾修正扣分系数，按 M 缩放
 
 # ============================================================
 # 13. 随机种子
@@ -198,6 +198,7 @@ def derive_parameters(values):
                           for y in (0.25, 0.75) for x in (0.25, 0.75)],
         "ACTION_DIM": 3 * k + m,
         "STATE_DIM": 6 * k + 4 * m + 1,
+        "REWARD_BATTERY_PENALTY_EFFECTIVE": values["REWARD_BATTERY_PENALTY"] * m / 15.0,
     }
 
 
@@ -209,6 +210,8 @@ def _configure_process():
     if snapshot:
         with Path(snapshot).open(encoding="utf-8") as handle:
             recorded = json.load(handle)["parameters"]
+        # Snapshots predating the shield surcharge used zero correction cost.
+        recorded.setdefault("REWARD_SHIELD_PENALTY", 0.0)
         parameters.update({key: recorded[key] for key in parameters})
     parameters.update(derive_parameters(parameters))
     parameters["WCT_POSITIONS"] = np.asarray(parameters["WCT_POSITIONS"], dtype=np.float64)

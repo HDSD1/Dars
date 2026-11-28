@@ -20,7 +20,7 @@ from config import (
     F_UE, F_UAV, KAPPA, S_CYCLES, V_UE,
     TASK_MIN, TASK_MAX, TASK_PROB, E_BATTERY_INIT,
     ACTION_DIM, STATE_DIM, ACTION_BOUND,
-    REWARD_BATTERY_PENALTY, BATTERY_LOW_THRESHOLD, REWARD_SHIELD_PENALTY,
+    REWARD_BATTERY_PENALTY_EFFECTIVE, BATTERY_LOW_THRESHOLD, REWARD_SHIELD_PENALTY,
     N_WCT, H_WCT, WCT_POSITIONS,
     ETA_WCT, THETA_WCT, MU_WCT, L_C, P_TH, P_MAX_WCT,
     N_CLUSTERS, CLUSTER_STD, V_CLUSTER,
@@ -379,14 +379,10 @@ class UAVEnv:
 
         reward = M * rho_mean  # ★ 归一化目标: M × mean(ρ_active)
 
-        # (c) 低电量安全约束惩罚 (按归一化缺口与 M/K 缩放, 与主奖励 M*rho_mean 同量级)
-        battery_penalty = 0.0
-        for k in range(K):
-            ratio = self.e_battery_uav[k] / E_BATTERY_INIT
-            if ratio < BATTERY_LOW_THRESHOLD:
-                norm_deficit = (BATTERY_LOW_THRESHOLD - ratio) / max(BATTERY_LOW_THRESHOLD, 1e-6)
-                battery_penalty += norm_deficit ** 1.5
-        reward -= REWARD_BATTERY_PENALTY * (M / K) * battery_penalty
+        # (c) 按各架 UAV 在时隙结束时的电量比例计算缺口平方和。
+        battery_ratio = self.e_battery_uav / E_BATTERY_INIT
+        deficit = np.maximum(BATTERY_LOW_THRESHOLD - battery_ratio, 0.0)
+        reward -= REWARD_BATTERY_PENALTY_EFFECTIVE * float(np.dot(deficit, deficit))
 
         # (d) 电量耗尽 → 终止 (无额外惩罚, 失去后续奖励即为隐式惩罚)
         any_dead = not all(energy_ok)

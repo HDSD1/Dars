@@ -125,7 +125,7 @@ class EnergyShieldTests(unittest.TestCase):
         positions = env.loc_uav.copy()
         _, reward, done, info = env.step(self.action)
         self.assertTrue(done)
-        self.assertLess(reward, 0)
+        self.assertEqual(reward, -float(model.M))
         self.assertEqual(info['shield_status'], 'no_feasible_candidate_found')
         self.assertIsNone(info['executed_action'])
         self.assertEqual(info['shield_checks'], 80)
