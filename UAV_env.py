@@ -20,7 +20,7 @@ from config import (
     F_UE, F_UAV, KAPPA, S_CYCLES, V_UE,
     TASK_MIN, TASK_MAX, TASK_PROB, E_BATTERY_INIT,
     ACTION_DIM, STATE_DIM, ACTION_BOUND,
-    REWARD_BATTERY_PENALTY, BATTERY_LOW_THRESHOLD,
+    REWARD_BATTERY_PENALTY, BATTERY_LOW_THRESHOLD, REWARD_SHIELD_PENALTY,
     N_WCT, H_WCT, WCT_POSITIONS,
     ETA_WCT, THETA_WCT, MU_WCT, L_C, P_TH, P_MAX_WCT,
     N_CLUSTERS, CLUSTER_STD, V_CLUSTER,
@@ -186,18 +186,22 @@ class UAVEnv:
                 original_failure_phase=original_check['phase'])
         else:
             result = self._step_candidate(selected)
-        info = result[3]
+        obs, reward, done, info = result
+        shield_status = ('no_feasible_candidate_found' if selected is None
+                         else 'accepted' if np.array_equal(selected, proposed)
+                         else 'corrected')
+        if shield_status == 'corrected':
+            reward -= REWARD_SHIELD_PENALTY * M
+            self.reward_log[-1] = reward
         info.update({
             'proposed_action': proposed,
             'executed_action': None if selected is None else selected.copy(),
             'shield_intervened': selected is None or not np.array_equal(selected, proposed),
             'shield_checks': checks,
             'shield_original_failure': original_check['phase'],
-            'shield_status': ('no_feasible_candidate_found' if selected is None
-                              else 'accepted' if np.array_equal(selected, proposed)
-                              else 'corrected'),
+            'shield_status': shield_status,
         })
-        return result
+        return obs, reward, done, info
 
     def _safety_candidates(self, action):
         """Bounded joint candidates; failure is not proof of an empty feasible set."""
@@ -375,14 +379,14 @@ class UAVEnv:
 
         reward = M * rho_mean  # ★ 归一化目标: M × mean(ρ_active)
 
-        # (c) 低电量安全约束惩罚 (二次函数)
+        # (c) 低电量安全约束惩罚 (按归一化缺口与 M/K 缩放, 与主奖励 M*rho_mean 同量级)
         battery_penalty = 0.0
         for k in range(K):
             ratio = self.e_battery_uav[k] / E_BATTERY_INIT
             if ratio < BATTERY_LOW_THRESHOLD:
-                deficit = BATTERY_LOW_THRESHOLD - ratio
-                battery_penalty += deficit ** 2
-        reward -= REWARD_BATTERY_PENALTY * battery_penalty
+                norm_deficit = (BATTERY_LOW_THRESHOLD - ratio) / max(BATTERY_LOW_THRESHOLD, 1e-6)
+                battery_penalty += norm_deficit ** 1.5
+        reward -= REWARD_BATTERY_PENALTY * (M / K) * battery_penalty
 
         # (d) 电量耗尽 → 终止 (无额外惩罚, 失去后续奖励即为隐式惩罚)
         any_dead = not all(energy_ok)
