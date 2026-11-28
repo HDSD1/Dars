@@ -1,0 +1,5 @@
+name: dars-ablation
+scenario: hotspot
+algorithms: [dars, no_atten, per_sac_cvx_no_surprise, per_sac_cvx_1step, per_sac_no_cvx]
+seeds: [42, 43, 44]
+episodes: 5000

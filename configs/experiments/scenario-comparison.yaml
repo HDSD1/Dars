@@ -1,0 +1,11 @@
+name: scenario-comparison
+scenario: hotspot
+algorithms: [dars, sac_cvx]
+seeds: [42, 43, 44]
+episodes: 5000
+cases:
+  hotspot: {}
+  uniform:
+    scenario: uniform
+  hotspot-nowct:
+    scenario: hotspot-nowct

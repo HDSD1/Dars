@@ -1,0 +1,3 @@
+# DARS with the user-attention network removed.
+agent: no_atten
+parameters: {}

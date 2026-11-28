@@ -45,6 +45,7 @@ class UAVEnv:
         self.action_dim = ACTION_DIM
         self.action_bound = ACTION_BOUND
         self.slot_num = SLOT_NUM
+        self.rng = np.random
         self.use_cvx_alloc = use_cvx_alloc
         self.use_hotspot = use_hotspot
         self.disable_wct = disable_wct
@@ -69,7 +70,10 @@ class UAVEnv:
         self.charge_log = []
 
     # ==================================================================
-    def reset(self):
+    def reset(self, seed=None):
+        if seed is not None:
+            self.rng = np.random.RandomState(seed)
+            self.current_step = 0
         self.e_battery_uav = np.full(K, E_BATTERY_INIT, dtype=np.float64)
 
         # ★ UAV 初始位置随机化 (在场地内随机撒点)
@@ -77,8 +81,8 @@ class UAVEnv:
         # 这样它们距离位于四个角落 (125,125 等) 的充电站都有一定距离 (~176米)
         # 能更有力地证明它们是“主动”飞过去充电的，而不是“恰好”出生在充电站旁边
         self.loc_uav = np.column_stack([
-            np.random.uniform(GROUND_LENGTH * 0.45, GROUND_LENGTH * 0.55, K),
-            np.random.uniform(GROUND_WIDTH * 0.45, GROUND_WIDTH * 0.55, K),
+            self.rng.uniform(GROUND_LENGTH * 0.45, GROUND_LENGTH * 0.55, K),
+            self.rng.uniform(GROUND_WIDTH * 0.45, GROUND_WIDTH * 0.55, K),
         ])
 
         # ★ 四象限簇中心 (固定位置)
@@ -548,8 +552,8 @@ class UAVEnv:
         locs = np.zeros((M, 2))
         for i in range(M):
             c = self.user_cluster_ids[i]
-            locs[i, 0] = self.cluster_centers[c, 0] + np.random.normal(0, CLUSTER_STD)
-            locs[i, 1] = self.cluster_centers[c, 1] + np.random.normal(0, CLUSTER_STD)
+            locs[i, 0] = self.cluster_centers[c, 0] + self.rng.normal(0, CLUSTER_STD)
+            locs[i, 1] = self.cluster_centers[c, 1] + self.rng.normal(0, CLUSTER_STD)
         locs[:, 0] = np.clip(locs[:, 0], 0, GROUND_LENGTH)
         locs[:, 1] = np.clip(locs[:, 1], 0, GROUND_WIDTH)
         return locs
@@ -694,19 +698,19 @@ class UAVEnv:
         else:
             probs = np.full(M, TASK_PROB)
 
-        self.active_mask = np.random.random(M) < probs
+        self.active_mask = self.rng.random(M) < probs
         self.task_list = np.zeros(M, dtype=np.float64)
         n_active = int(np.sum(self.active_mask))
         if n_active > 0:
-            self.task_list[self.active_mask] = np.random.randint(
+            self.task_list[self.active_mask] = self.rng.randint(
                 TASK_MIN, TASK_MAX + 1, n_active).astype(np.float64)
 
     def _update_ue(self):
         # ★ 1. 用户小范围随机移动 (围绕簇中心)
         for i in range(M):
             c = self.user_cluster_ids[i]
-            self.loc_ue[i, 0] = self.cluster_centers[c, 0] + np.random.normal(0, CLUSTER_STD)
-            self.loc_ue[i, 1] = self.cluster_centers[c, 1] + np.random.normal(0, CLUSTER_STD)
+            self.loc_ue[i, 0] = self.cluster_centers[c, 0] + self.rng.normal(0, CLUSTER_STD)
+            self.loc_ue[i, 1] = self.cluster_centers[c, 1] + self.rng.normal(0, CLUSTER_STD)
         self.loc_ue[:, 0] = np.clip(self.loc_ue[:, 0], 0, GROUND_LENGTH)
         self.loc_ue[:, 1] = np.clip(self.loc_ue[:, 1], 0, GROUND_WIDTH)
 

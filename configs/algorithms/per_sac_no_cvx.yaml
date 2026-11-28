@@ -1,0 +1,3 @@
+# Retrain the DARS policy with equal resource allocation.
+agent: per_sac_no_cvx
+parameters: {}

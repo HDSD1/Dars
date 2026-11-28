@@ -1,0 +1,4 @@
+environment:
+  use_hotspot: true
+  disable_wct: true
+parameters: {}

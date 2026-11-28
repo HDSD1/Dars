@@ -2,6 +2,10 @@
 多 UAV-MEC 计算卸载系统 · 全局参数配置 (V4 — 优化版)
 """
 
+import json
+import os
+from pathlib import Path
+
 import numpy as np
 
 # ============================================================
@@ -20,8 +24,6 @@ N_MAX = 10                  # 每架 UAV 最大同时服务 UE 数
 T_TOTAL = 400.0             # 一个 episode 总时长 (s)
 T_FLY = 1.0                 # 每时隙中飞行阶段时长 (s)
 T_COM = 7.0                 # 每时隙中悬停计算阶段时长 (s)
-TAU_SLOT = T_FLY + T_COM    # 时隙长度 = 8 s
-SLOT_NUM = int(T_TOTAL / TAU_SLOT)  # 时隙数 = 50
 
 # ============================================================
 # 3. UAV 运动参数
@@ -56,8 +58,6 @@ B_ENV = 0.16                # 环境参数 b_e (Urban)
 # 额外路径损耗 (dB → 线性)
 MU_LOS_DB = 1.0             # LoS 额外路径损耗 (dB)
 MU_NLOS_DB = 20.0           # NLoS 额外路径损耗 (dB)
-MU_LOS = 10 ** (MU_LOS_DB / 10)    # LoS 线性衰减因子 ≈ 1.259
-MU_NLOS = 10 ** (MU_NLOS_DB / 10)   # NLoS 线性衰减因子 = 100
 
 # 路径损耗指数
 ALPHA_PL = 2.0              # 路径损耗指数 α
@@ -66,7 +66,6 @@ ALPHA_PL = 2.0              # 路径损耗指数 α
 FC = 2e9                    # 载频 2 GHz
 C_LIGHT = 3e8               # 光速 (m/s)
 # 自由空间 1m 处参考增益: (c / 4πf)^2
-ALPHA0 = (C_LIGHT / (4 * np.pi * FC)) ** 2  # ≈ 1.42e-5
 
 # ============================================================
 # 6. 通信参数
@@ -106,12 +105,6 @@ E_BATTERY_INIT = 40000.0   # UAV 初始电池电量 (J) = 40 kJ (★ V5: 50→40
 # ============================================================
 N_WCT = 4                                          # 4 个充电站 (四象限)
 H_WCT = 70.0                                       # WCT 安装在高架上 (70m, 距 UAV 30m)
-WCT_POSITIONS = np.array([                          # 四象限中心
-    [GROUND_LENGTH * 0.25, GROUND_WIDTH * 0.25],    # 左下
-    [GROUND_LENGTH * 0.75, GROUND_WIDTH * 0.25],    # 右下
-    [GROUND_LENGTH * 0.25, GROUND_WIDTH * 0.75],    # 左上
-    [GROUND_LENGTH * 0.75, GROUND_WIDTH * 0.75],    # 右上
-], dtype=np.float64)
 # 充电功率: P = η / (θ * l + μ)²
 # 正上方 (l=10m): P = 50000/(0.5*10+0.1)² ≈ 1923W → 被 P_TH 截断到 200W
 # 水平 50m (l≈51m): P = 50000/(25.6)² ≈ 76W
@@ -126,9 +119,7 @@ P_MAX_WCT = 200.0           # 单个 WCT 最大输出功率 (★ V5: 500→200)
 # ============================================================
 # 10. 动作/状态维度
 # ============================================================
-ACTION_DIM = 3 * K + M                   # 3K (cos,sin,speed) + M (offload)
 ACTION_BOUND = [-1.0, 1.0]
-STATE_DIM = K + 2*K + 2*M + M + M + 3*K + 1   # 6K + 4M + 1 (含 active_mask + WCT 距离)
 
 # ============================================================
 # 10. DDPG 训练超参数
@@ -177,3 +168,52 @@ BATTERY_LOW_THRESHOLD = 0.3   # 低电量阈值 (30%)
 # 13. 随机种子
 # ============================================================
 SEED = 42
+
+# DARS-specific defaults.
+N_STEP = 3
+LAMBDA_SURPRISE = 0.3
+ATTENTION_EMBED_DIM = 64
+ATTENTION_HEADS = 2
+PER_SAC_ALPHA = 0.4
+PER_SAC_BETA_START = 0.4
+PER_SAC_BETA_FRAMES = 40000
+PER_SAC_EPSILON = 1e-5
+PER_SAC_MAX_IS_WEIGHT = 3.0
+REWARD_EMA_DECAY = 0.995
+ACTOR_DELAY = 2
+
+
+def derive_parameters(values):
+    k, m = values["K"], values["M"]
+    length, width = values["GROUND_LENGTH"], values["GROUND_WIDTH"]
+    tau_slot = values["T_FLY"] + values["T_COM"]
+    return {
+        "TAU_SLOT": tau_slot,
+        "SLOT_NUM": int(values["T_TOTAL"] / tau_slot),
+        "MU_LOS": 10 ** (values["MU_LOS_DB"] / 10),
+        "MU_NLOS": 10 ** (values["MU_NLOS_DB"] / 10),
+        "ALPHA0": (values["C_LIGHT"] / (4 * np.pi * values["FC"])) ** 2,
+        "WCT_POSITIONS": [[length * x, width * y]
+                          for y in (0.25, 0.75) for x in (0.25, 0.75)],
+        "ACTION_DIM": 3 * k + m,
+        "STATE_DIM": 6 * k + 4 * m + 1,
+    }
+
+
+def _configure_process():
+    # Legacy agents import constants at module load. Each new run uses a fresh
+    # process so all imports see the same parameters for that run.
+    parameters = dict(PARAMETER_DEFAULTS)
+    snapshot = os.environ.get("DARS_RUN_CONFIG")
+    if snapshot:
+        with Path(snapshot).open(encoding="utf-8") as handle:
+            recorded = json.load(handle)["parameters"]
+        parameters.update({key: recorded[key] for key in parameters})
+    parameters.update(derive_parameters(parameters))
+    parameters["WCT_POSITIONS"] = np.asarray(parameters["WCT_POSITIONS"], dtype=np.float64)
+    globals().update(parameters)
+
+
+PARAMETER_DEFAULTS = {key: value for key, value in globals().copy().items()
+                      if key.isupper() and not key.startswith("_")}
+_configure_process()

@@ -3,5 +3,6 @@ __pycache__/
 .vscode/
 No_necesery/
 results/
+/runs/
 tmp/
 output/

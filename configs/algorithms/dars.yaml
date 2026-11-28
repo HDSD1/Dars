@@ -1,0 +1,3 @@
+agent: dars
+parameters: {}
+# To override defaults, add keys here, e.g. N_STEP, LAMBDA_SURPRISE, LR_ACTOR.

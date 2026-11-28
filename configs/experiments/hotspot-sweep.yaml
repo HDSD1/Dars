@@ -1,0 +1,12 @@
+name: hotspot-sweep
+scenario: hotspot
+algorithms: [dars, sac_cvx, td3_cvx]
+seeds: [42, 43, 44]
+episodes: 5000
+sweep_axis: HOTSPOT_HOT_PROB
+cases:
+  hot-0.6: {HOTSPOT_HOT_PROB: 0.6, HOTSPOT_COLD_PROB: 0.4}
+  hot-0.7: {HOTSPOT_HOT_PROB: 0.7, HOTSPOT_COLD_PROB: 0.3}
+  hot-0.8: {HOTSPOT_HOT_PROB: 0.8, HOTSPOT_COLD_PROB: 0.2}
+  hot-0.9: {HOTSPOT_HOT_PROB: 0.9, HOTSPOT_COLD_PROB: 0.1}
+  hot-1.0: {HOTSPOT_HOT_PROB: 1.0, HOTSPOT_COLD_PROB: 0.0}

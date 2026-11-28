@@ -1,0 +1,6 @@
+# Resume checks hash the raw Python source bytes recorded by the experiment.
+/*.py text eol=crlf
+/src/dars/*.py text eol=crlf
+/experiment.py text eol=lf
+/src/dars/evaluation.py text eol=lf
+/src/dars/reporting.py text eol=lf

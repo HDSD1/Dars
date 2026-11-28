@@ -1,0 +1,3 @@
+# The registered variant uses single-step returns.
+agent: per_sac_cvx_1step
+parameters: {}

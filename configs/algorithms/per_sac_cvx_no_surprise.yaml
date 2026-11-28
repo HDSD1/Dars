@@ -1,0 +1,3 @@
+# The registered variant fixes LAMBDA_SURPRISE at zero.
+agent: per_sac_cvx_no_surprise
+parameters: {}

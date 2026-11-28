@@ -40,35 +40,16 @@ from config import (
     LR_ACTOR, LR_CRITIC, GAMMA, TAU_SOFT,
     MEMORY_CAPACITY, BATCH_SIZE,
     HIDDEN_DIM_1, HIDDEN_DIM_2, GRAD_CLIP,
+    N_STEP, LAMBDA_SURPRISE, ATTENTION_EMBED_DIM, ATTENTION_HEADS,
+    PER_SAC_ALPHA, PER_SAC_BETA_START, PER_SAC_BETA_FRAMES, PER_SAC_EPSILON,
+    PER_SAC_MAX_IS_WEIGHT, REWARD_EMA_DECAY, ACTOR_DELAY,
 )
-
-# ★ PER-SAC 专用超参数 (覆盖 config.py, 不影响 PER-DDPG)
-#   - α 降低: 高维动作空间需要更多样本多样性
-#   - β 退火加速: 确保训练中期 IS 权重已无偏
-#   - ε 增大: 防止低 TD-error 样本永远采不到
-PER_SAC_ALPHA = 0.4
-PER_SAC_BETA_START = 0.4
-PER_SAC_BETA_FRAMES = 40000
-PER_SAC_EPSILON = 1e-5
-PER_SAC_MAX_IS_WEIGHT = 3.0
-
-# ★ V3: 双优先级 — Reward Surprise 参数
-LAMBDA_SURPRISE = 0.3           # 奖励偏差优先级的权重 (0=退化为纯 TD-error PER)
-REWARD_EMA_DECAY = 0.995        # 奖励 EMA 衰减率 (越大越平滑)
-
-# N-step return 参数
-N_STEP = 3
-
-# 延迟更新
-ACTOR_DELAY = 2
 
 DEVICE = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
 LOG_SIG_MAX = 2
 LOG_SIG_MIN = -20
 
 # ★ V4: Task-Demand Attention 参数
-ATTENTION_EMBED_DIM = 64    # 用户特征 attention 嵌入维度
-ATTENTION_HEADS = 2         # Multi-Head Attention 头数
 USER_FEAT_DIM = 4           # 每用户特征维度: (loc_x, loc_y, task, active)
 UAV_FEAT_DIM = 6 * K + 1    # UAV 级特征维度: battery(K)+loc(2K)+wct(3K)+time(1)
 
@@ -508,7 +489,7 @@ class PERSACAgent:
       ④ 延迟 actor 更新 → 减少 PER 方差影响
       ⑤ SAC 专用 PER 超参数 → α↓ β退火↑
     """
-    def __init__(self, s_dim=STATE_DIM, a_dim=ACTION_DIM):
+    def __init__(self, s_dim=STATE_DIM, a_dim=ACTION_DIM, *, n_step=None, lambda_surprise=None):
         self.s_dim = s_dim
         self.a_dim = a_dim
         self.learn_step = 0
@@ -529,11 +510,12 @@ class PERSACAgent:
         self.alpha_optimizer = optim.Adam([self.log_alpha], lr=LR_ACTOR)
 
         # ★ PER 经验回放 (SAC 专用超参数)
-        self.buffer = PERBufferSAC(MEMORY_CAPACITY, s_dim, a_dim)
+        self.buffer = PERBufferSAC(MEMORY_CAPACITY, s_dim, a_dim, lambda_surprise)
 
         # ★ N-step buffer
-        self.n_step_buffer = NStepBuffer(n_step=N_STEP, gamma=GAMMA)
-        self.n_step_gamma = GAMMA ** N_STEP  # γ^n, 用于 target Q 折扣
+        n_step = N_STEP if n_step is None else n_step
+        self.n_step_buffer = NStepBuffer(n_step=n_step, gamma=GAMMA)
+        self.n_step_gamma = GAMMA ** n_step  # γ^n, 用于 target Q 折扣
 
         self.ou_noise = OUNoise(a_dim)  # 兼容接口
 
@@ -551,6 +533,19 @@ class PERSACAgent:
                 # 随机策略 (训练)
                 action, _, _ = self.actor.sample(state_tensor)
         return action.cpu().numpy()[0]
+
+    def attention_weights(self, state):
+        attention = getattr(self.actor, "user_attn", None)
+        if attention is None:
+            return None
+        tensor = torch.as_tensor(state, dtype=torch.float32, device=DEVICE).unsqueeze(0)
+        _, users = decompose_state(tensor)
+        with torch.no_grad():
+            embedding = attention.user_proj(users)
+            _, weights = attention.mha(
+                embedding, embedding, embedding, need_weights=True, average_attn_weights=False,
+            )
+        return weights.squeeze(0).cpu().numpy()
 
     def store(self, s, a, r, s_, done):
         """

@@ -1,44 +1,14 @@
-"""
-自动化参数敏感性分析脚本 (V4 — 支持分方法运行 + 单独 rho 曲线画图 + 6算法测试)
-===========================================================================
-实验参数:
-  1. 用户密度 M = [15, 20, 25, 30, 35]
-  2. UAV 数量 K = [2, 3, 4, 5, 6]
-  3. 初始电池电量 E = [20000.0, 25000.0, 30000.0, 35000.0, 40000.0]
-  4. 热冷比 HOTSPOT_HOT_PROB = [0.6, 0.7, 0.8, 0.9, 1.0]
-
-算法列表:
-  - DARS (Ours): per_sac_cvx
-  - SAC: sac_cvx
-  - Random: random
-  - TD3: td3_cvx
-  - MADDPG: maddpg_cvx
-  - ESAC-PER: esac_per_cvx
-
-核心设计:
-  - 【分方法运行保护】：提取数据时，同时检查临时目录和 results/sensitivity/raw_data/ 已归档目录。
-    即使你多次分批、分算法、单个算法运行，先前跑完的算法数据也绝对不会丢失，会自动累积合并到同一图表中！
-  - 【单独 rho 曲线输出】：除 2x2 综合学术图外，新增单独输出的 Average Delay Reduction Ratio (rho) 专属高清图，直接用于论文排版。
-  - 【多种子/单种子兼容】：通过 --seeds 参数传入单个种子（如 --seeds 42）即可实现不做多种子平均的快速测试。
-"""
+"""Sensitivity CLI for new runs and historical sensitivity figures."""
 
 import os
 import sys
-import re
-import shutil
 import argparse
-import subprocess
-import signal
-import atexit
 import json
-import csv
 import numpy as np
 import matplotlib.pyplot as plt
 
 # 目标文件路径
 DDPG_DIR = os.path.dirname(os.path.abspath(__file__))
-CONFIG_PATH = os.path.join(DDPG_DIR, "config.py")
-BACKUP_PATH = os.path.join(DDPG_DIR, "config.py.bak")
 SENS_DIR = os.path.join(DDPG_DIR, "results", "sensitivity")
 
 # 设置字体为 Times New Roman
@@ -107,84 +77,7 @@ STYLES = {
 
 
 # ============================================================
-# config.py 操作
-# ============================================================
-def backup_config():
-    """备份 config.py"""
-    if not os.path.exists(BACKUP_PATH):
-        shutil.copy2(CONFIG_PATH, BACKUP_PATH)
-        print(f"[Info] Backup config.py -> config.py.bak")
-
-
-def restore_config():
-    """恢复 config.py"""
-    if os.path.exists(BACKUP_PATH):
-        shutil.copy2(BACKUP_PATH, CONFIG_PATH)
-        os.remove(BACKUP_PATH)
-        print(f"[Info] Restored config.py from backup.")
-
-
-def modify_config(var_name, new_value):
-    """用正则替换 config.py 中的变量赋值"""
-    with open(CONFIG_PATH, 'r', encoding='utf-8') as f:
-        content = f.read()
-
-    pattern = rf"^({var_name}\s*=\s*)[0-9]+\.?[0-9]*"
-    replacement = rf"\g<1>{new_value}"
-
-    new_content, count = re.subn(pattern, replacement, content, flags=re.MULTILINE)
-
-    if count == 0:
-        print(f"[Error] Variable '{var_name}' not found in config.py!")
-        return False
-
-    with open(CONFIG_PATH, 'w', encoding='utf-8') as f:
-        f.write(new_content)
-
-    print(f"  -> Modified {var_name} = {new_value}")
-    return True
-
-
-# ============================================================
-# 训练执行
-# ============================================================
-def run_training_for_all_algos(exp_name, value, episodes, algos, seeds):
-    """调用 train_unified.py 执行所有种子和算法的训练 (带异常保护)"""
-    failed = []
-
-    for seed in seeds:
-        tag = f"sens_{exp_name}_{value}_seed{seed}"
-        for algo in algos:
-            cmd = [
-                sys.executable, "train_unified.py",
-                "--algo", algo,
-                "--episodes", str(episodes),
-                "--seed", str(seed),
-                "--tag", tag
-            ]
-            print(f"\n{'='*72}")
-            print(f"[{exp_name}] {algo} | Seed={seed} | {exp_name}={value} | {episodes} eps")
-            print(f"{'='*72}")
-
-            try:
-                process = subprocess.Popen(cmd, cwd=DDPG_DIR)
-                process.wait()
-
-                if process.returncode != 0:
-                    print(f"[Warning] Training failed for {algo} at {exp_name}={value}, Seed={seed} "
-                          f"(exit code: {process.returncode}), skipping...")
-                    failed.append((algo, seed))
-            except Exception as e:
-                print(f"[Error] Exception running {algo} for Seed={seed}: {e}, skipping...")
-                failed.append((algo, seed))
-
-    if failed:
-        print(f"\n[Summary] Failed runs for {exp_name}={value}: {failed}")
-    return True
-
-
-# ============================================================
-# 结果提取与多种子平均 (支持分方法运行、累加合并)
+# 历史结果读取
 # ============================================================
 def extract_average_performance(exp_name, val, algos, seeds):
     """
@@ -236,64 +129,6 @@ def extract_average_performance(exp_name, val, algos, seeds):
     return perf_dict
 
 
-def consolidate_and_clean(exp_name, val, algos, seeds):
-    """将所有临时目录的 npz 拷贝到 raw_data 归档目录，然后清理临时目录，保持工作区干净"""
-    dst_dir = os.path.join(SENS_DIR, "raw_data")
-    os.makedirs(dst_dir, exist_ok=True)
-    
-    for seed in seeds:
-        tag = f"sens_{exp_name}_{val}_seed{seed}"
-        src_dir = os.path.join(DDPG_DIR, "results", tag)
-        if not os.path.exists(src_dir):
-            continue
-            
-        for algo in algos:
-            src_file = os.path.join(src_dir, f"{algo}.npz")
-            if os.path.exists(src_file):
-                dst_file = os.path.join(dst_dir, f"{exp_name}_{val}_seed{seed}_{algo}.npz")
-                shutil.copy2(src_file, dst_file)
-                
-        try:
-            shutil.rmtree(src_dir)
-            print(f"  [Cleaned] Temporary folder 'results/{tag}' deleted. Raw data consolidated.")
-        except Exception as e:
-            print(f"  [Warning] Failed to delete 'results/{tag}': {e}")
-
-
-def save_summary_data(exp_name, results_dict, seeds):
-    """将所有算法和参数点的汇总提取数据，保存到单个 JSON 和单个 CSV 文件中"""
-    sens_dir = SENS_DIR
-    os.makedirs(sens_dir, exist_ok=True)
-    
-    # 1. 保存单个汇总 JSON
-    json_path = os.path.join(sens_dir, f"summary_{exp_name}.json")
-    with open(json_path, 'w', encoding='utf-8') as f:
-        json.dump(results_dict, f, indent=4, ensure_ascii=False)
-    print(f"[Summary] Saved consolidated JSON: {json_path}")
-    
-    # 2. 保存单个汇总 CSV
-    csv_path = os.path.join(sens_dir, f"summary_{exp_name}.csv")
-    with open(csv_path, 'w', newline='', encoding='utf-8') as f:
-        writer = csv.writer(f)
-        writer.writerow(['Parameter_Value', 'Algorithm', 'Reward', 'Rho', 'Delay', 'Survival', 'Seeds_Count'])
-        for val, algos in sorted(results_dict.items(), key=lambda x: float(x[0])):
-            for algo, metrics in algos.items():
-                display_name = STYLES.get(algo, {}).get('label', algo)
-                writer.writerow([
-                    val,
-                    display_name,
-                    round(metrics['reward'], 2),
-                    round(metrics['rho'], 4),
-                    round(metrics['delay'], 3),
-                    round(metrics['survival'], 1),
-                    metrics.get('seeds_count', len(seeds))
-                ])
-    print(f"[Summary] Saved consolidated CSV: {csv_path}")
-
-
-# ============================================================
-# 画图 (学术出版级)
-# ============================================================
 def plot_sensitivity_2x2(exp_name, x_values, x_label, results_dict, algos):
     """画 2x2 子图的敏感性综合对比曲线图"""
     norm_dict = {}
@@ -415,17 +250,6 @@ def plot_sensitivity_rho_only(exp_name, x_values, x_label, results_dict, algos):
 # ============================================================
 # 主逻辑
 # ============================================================
-def _emergency_restore():
-    """紧急恢复 config.py"""
-    if os.path.exists(BACKUP_PATH):
-        try:
-            shutil.copy2(BACKUP_PATH, CONFIG_PATH)
-            os.remove(BACKUP_PATH)
-            print(f"\n[Emergency] Config restored from backup.")
-        except Exception:
-            print(f"\n[Emergency] FAILED to restore config! Copy {BACKUP_PATH} -> {CONFIG_PATH}")
-
-
 def main():
     global TARGET_ALGOS, SENS_DIR
     
@@ -444,7 +268,7 @@ def main():
     parser.add_argument('--algos', type=str, default='per_sac_cvx,sac_cvx,random,td3_cvx,maddpg_cvx,esac_per_cvx',
                         help='对比的对比算法列表，逗号分隔')
     parser.add_argument('--out', type=str, default='sensitivity',
-                        help='results/ 下的输出文件夹名，例如 sensitivity_v1')
+                        help='新批次名称前缀。仅画图模式下指 results/ 的历史目录')
     args = parser.parse_args()
 
     SENS_DIR = os.path.join(DDPG_DIR, "results", args.out)
@@ -470,85 +294,50 @@ def main():
     print(f"  Seeds: {seeds} (传入单个种子即为单随机种子测试)")
     print(f"  Algorithms to track: {algos} (支持分方法运行！)")
     print(f"  Episodes per point: {episodes}")
-    print(f"  Output folder: {SENS_DIR}")
+    print(f"  Output folder: {SENS_DIR if args.plot_only else os.path.join(DDPG_DIR, 'runs')}")
     print(f"{'#'*75}\n")
 
     if not args.plot_only:
-        atexit.register(_emergency_restore)
-        try:
-            signal.signal(signal.SIGINT, lambda s, f: sys.exit(1))
-            signal.signal(signal.SIGTERM, lambda s, f: sys.exit(1))
-        except (OSError, AttributeError):
-            pass
+        from config import PARAMETER_DEFAULTS
+        from experiment import run_batch
+        from src.dars.configuration import ROOT, resolve_experiment
 
-    try:
-        if not args.plot_only:
-            backup_config()
+        status = 0
+        for dimension in exp_names:
+            exp = EXPERIMENTS[dimension]
+            cases = {}
+            for value in exp["values"]:
+                if dimension == "TASK" and value < PARAMETER_DEFAULTS["TASK_MIN"]:
+                    print(f"Skipping TASK_MAX={value}: below TASK_MIN={PARAMETER_DEFAULTS['TASK_MIN']}")
+                    continue
+                coupled = {key: function(value) for key, function in exp["coupled"].items()}
+                cases[f"{dimension.lower()}-{value}"] = {exp["var"]: value, **coupled}
+            spec = {
+                "name": f"{args.out}-{dimension.lower()}", "scenario": "hotspot",
+                "episodes": episodes, "algorithms": algos, "seeds": seeds,
+                "sweep_axis": exp["var"], "cases": cases,
+            }
+            if args.smoke_test:
+                spec["eval_seeds"] = [10000, 10001]
+            options = argparse.Namespace(runs_dir=ROOT / "runs", resume=None, no_report=False)
+            status |= run_batch(resolve_experiment(spec), options)
+        return status
 
-        for exp_name in exp_names:
-            exp = EXPERIMENTS[exp_name]
-            var_name = exp['var']
-            values = exp['values']
-            xlabel = exp['xlabel']
-            coupled = exp.get('coupled', {})
-
-            print(f"\n>>> Experiment: {exp_name} ({var_name} = {values})")
-
-            results = {}
-            json_path = os.path.join(SENS_DIR, f"summary_{exp_name}.json")
-            
-            # 读取以前的汇总结果（如果有），确保分方法运行时能够逐步添加算法
-            if os.path.exists(json_path):
-                try:
-                    with open(json_path, 'r', encoding='utf-8') as f:
-                        results = json.load(f)
-                    print(f"  [Load] Loaded existing results from: {json_path}")
-                except Exception as e:
-                    print(f"  [Load] Failed to load existing {json_path}: {e}")
-
-            # 运行训练
-            for val in values:
-                if not args.plot_only:
-                    success = modify_config(var_name, val)
-                    if not success:
-                        continue
-                    for coupled_var, func in coupled.items():
-                        coupled_val = func(val)
-                        modify_config(coupled_var, coupled_val)
-
-                    try:
-                        run_training_for_all_algos(exp_name, val, episodes, algos, seeds)
-                    except Exception as e:
-                        print(f"[Error] Exception in training loop for {exp_name}={val}: {e}")
-
-                # 提取性能（包含临时结果和 raw_data 已归档结果，合并各算法）
-                perf = extract_average_performance(exp_name, val, TARGET_ALGOS, seeds)
-                if perf:
-                    results[str(val)] = perf
-                    if not args.plot_only:
-                        # 归档并清理临时目录
-                        consolidate_and_clean(exp_name, val, algos, seeds)
-
-            # 保存本次运行的累加汇总数据 (JSON + CSV)
-            if not args.plot_only and results:
-                save_summary_data(exp_name, results, seeds)
-
-            # 画图（2x2综合图 + 单独学术级的 rho 曲线图）
-            try:
-                plot_sensitivity_2x2(exp_name, values, xlabel, results, TARGET_ALGOS)
-                plot_sensitivity_rho_only(exp_name, values, xlabel, results, TARGET_ALGOS)
-            except Exception as e:
-                print(f"[Error] Plotting failed for {exp_name}: {e}")
-
-    except KeyboardInterrupt:
-        print("\n[Interrupt] User aborted.")
-    except Exception as e:
-        print(f"\n[Fatal Error] {e}")
-    finally:
-        if not args.plot_only:
-            restore_config()
-            print("\n[Done] Config restored. All experiments finished.")
+    for dimension in exp_names:
+        exp = EXPERIMENTS[dimension]
+        json_path = os.path.join(SENS_DIR, f"summary_{dimension}.json")
+        results = {}
+        if os.path.isfile(json_path):
+            with open(json_path, encoding="utf-8") as handle:
+                results.update(json.load(handle))
+        for value in exp["values"]:
+            performance = extract_average_performance(dimension, value, algos, seeds)
+            if performance:
+                results[str(value)] = performance
+        plot_sensitivity_2x2(dimension, exp["values"], exp["xlabel"], results, algos)
+        plot_sensitivity_rho_only(dimension, exp["values"], exp["xlabel"], results, algos)
+    return 0
 
 
-if __name__ == '__main__':
-    main()
+if __name__ == "__main__":
+    sys.exit(main())

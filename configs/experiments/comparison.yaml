@@ -1,0 +1,11 @@
+name: main-comparison
+scenario: hotspot
+algorithms: [dars, esac_per_cvx, sac_cvx, td3_cvx, maddpg_cvx]
+seeds: [42, 43, 44]
+episodes: 15000
+cases:
+  main:
+    K: 2
+    M: 30
+    HOTSPOT_HOT_PROB: 0.5
+    HOTSPOT_COLD_PROB: 0.5
