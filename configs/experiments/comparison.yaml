@@ -7,5 +7,5 @@ cases:
   main:
     K: 2
     M: 30
-    HOTSPOT_HOT_PROB: 0.5
-    HOTSPOT_COLD_PROB: 0.5
+    HOTSPOT_HOT_PROB: 0.9
+    HOTSPOT_COLD_PROB: 0.1
