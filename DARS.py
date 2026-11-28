@@ -624,12 +624,12 @@ class PERSACAgent:
 
             # ---- α 自动调节 (也延迟, 与 actor 同步) ----
             # ★ Phase-Aware Adaptive Temperature (阶段感知自适应温度)
-            # 当 surprise_ema 增大时, 目标熵约束更加严格(即要求更高的熵, target_entropy 更负)
+            # 当 surprise_ema 增大时, 提高目标熵 (target_entropy 为负值, 除以 boost 后更接近 0)
             # 从而强制 α 升高，进行强力探索以适应簇切换。
             surprise = self.buffer.surprise_ema
             # surprise 一般在 0~50 波动, 适当缩放
-            exploration_boost = 1.0 + min(2.0, surprise / 40.0) 
-            dynamic_target_entropy = self.target_entropy * exploration_boost
+            exploration_boost = 1.0 + min(2.0, surprise / 40.0)
+            dynamic_target_entropy = self.target_entropy / exploration_boost
 
             alpha_loss = -(self.log_alpha *
                            (log_prob + dynamic_target_entropy).detach()).mean()
