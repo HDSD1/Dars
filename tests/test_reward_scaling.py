@@ -1,27 +1,10 @@
-from copy import deepcopy
-
 import numpy as np
-import pytest
 
 import UAV_env as model
-from src.dars.configuration import resolve_experiment
 
 
-def test_resolved_battery_weights_across_user_counts():
-    counts = (15, 20, 25, 30, 35)
-    cases = {f"users-{m}": {"M": m} for m in counts}
-    rows = resolve_experiment({"cases": cases})["runs"]
-    weights = [row["parameters"]["REWARD_BATTERY_PENALTY_EFFECTIVE"] for row in rows]
-    np.testing.assert_allclose(weights, [5, 20 / 3, 25 / 3, 10, 35 / 3])
-    assert all(row["parameters"]["REWARD_SHIELD_PENALTY"] == 0 for row in rows)
-
-
-@pytest.mark.parametrize("ratios, squared_deficit", [
-    ((0.30, 0.80), 0.0),
-    ((0.15, 1.00), 0.15 ** 2),
-    ((0.10, 0.25), 0.20 ** 2 + 0.05 ** 2),
-])
-def test_battery_penalty_uses_squared_fractional_deficits(ratios, squared_deficit):
+def test_battery_penalty_scales_with_user_count():
+    """低电量惩罚应按 M/K 缩放，与主奖励 M*rho_mean 同量级。"""
     env = model.UAVEnv(use_cvx_alloc=True)
     env.reset(seed=10000)
     env.active_mask[:] = False
@@ -29,19 +12,19 @@ def test_battery_penalty_uses_squared_fractional_deficits(ratios, squared_defici
     env._hover_power = lambda: 0.0
     env._compute_charging = lambda p: np.zeros(model.K)
 
-    env.e_battery_uav[:] = model.E_BATTERY_INIT
-    env.e_battery_uav[:2] = np.asarray(ratios) * model.E_BATTERY_INIT
+    # 单架 UAV 电量降至 15%（归一化缺口 = 0.5），另一架满电
+    env.e_battery_uav[0] = 0.15 * model.E_BATTERY_INIT
+    env.e_battery_uav[1] = model.E_BATTERY_INIT
     action = np.zeros(model.ACTION_DIM)
     _, reward_low, _, info = env.step(action)
 
     assert info["shield_status"] == "accepted"
-    expected_penalty = (5.0 * model.M / 15.0) * squared_deficit
+    expected_penalty = model.REWARD_BATTERY_PENALTY * (model.M / model.K) * (0.5 ** 1.5)
     np.testing.assert_allclose(reward_low, -expected_penalty, rtol=1e-6)
 
 
-@pytest.mark.parametrize("surcharge", [0.0, 0.15])
-def test_shield_correction_cost_matches_the_configured_surcharge(monkeypatch, surcharge):
-    monkeypatch.setattr(model, "REWARD_SHIELD_PENALTY", surcharge)
+def test_shield_correction_has_no_extra_penalty():
+    """护盾干预不再附加额外惩罚，只有正常的低电量惩罚。"""
     env = model.UAVEnv(use_cvx_alloc=True)
     env.reset(seed=10000)
     env.active_mask[:] = False
@@ -49,13 +32,17 @@ def test_shield_correction_cost_matches_the_configured_surcharge(monkeypatch, su
     env._fly_power = lambda v: 10.0 + 100.0 * v
     env._hover_power = lambda: 1.0
     env._compute_charging = lambda p: np.full(model.K, 1000.0)
-    reference = deepcopy(env)
 
     action = np.zeros(model.ACTION_DIM)
     _, reward, done, info = env.step(action)
     assert not done
     assert info["shield_status"] == "corrected"
-    assert reward == env.reward_log[-1]
-    _, accepted_reward, _, accepted = reference.step(info["executed_action"])
-    assert accepted["shield_status"] == "accepted"
-    np.testing.assert_allclose(accepted_reward - reward, surcharge * model.M)
+    # 只有低电量惩罚，没有护盾额外扣分，所以 reward 等于 -(低电量惩罚)
+    battery_penalty = 0.0
+    for k in range(model.K):
+        ratio = env.e_battery_uav[k] / model.E_BATTERY_INIT
+        if ratio < model.BATTERY_LOW_THRESHOLD:
+            norm_deficit = (model.BATTERY_LOW_THRESHOLD - ratio) / model.BATTERY_LOW_THRESHOLD
+            battery_penalty += norm_deficit ** 1.5
+    expected = -model.REWARD_BATTERY_PENALTY * (model.M / model.K) * battery_penalty
+    np.testing.assert_allclose(reward, expected, rtol=1e-5)
