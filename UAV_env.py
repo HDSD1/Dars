@@ -21,10 +21,10 @@ from config import (
     TASK_MIN, TASK_MAX, TASK_PROB, E_BATTERY_INIT,
     ACTION_DIM, STATE_DIM, ACTION_BOUND,
     REWARD_BATTERY_PENALTY, BATTERY_LOW_THRESHOLD,
-    N_WCT, H_WCT, WCT_POSITIONS,
+    H_WCT, WCT_POSITIONS,
     ETA_WCT, THETA_WCT, MU_WCT, L_C, P_TH, P_MAX_WCT,
     N_CLUSTERS, CLUSTER_STD, V_CLUSTER,
-    HOTSPOT_HOT_PROB, HOTSPOT_COLD_PROB,
+    HOTSPOT_HOT_PROB, HOTSPOT_COLD_PROB, validate_hotspot_phases,
 )
 
 
@@ -32,14 +32,17 @@ class UAVEnv:
     """多 UAV-MEC 计算卸载环境 (V5, 支持凸优化算力分配)."""
 
     def __init__(self, use_cvx_alloc=False,
-                 use_hotspot=True, disable_wct=False):
+                 use_hotspot=True, disable_wct=False, hotspot_phases=None,
+                 random_hotspot_phases=False):
         """
         Args:
             use_cvx_alloc: True → 凸优化最优算力+带宽分配
                            False → 传统均分 (Baseline)
-            use_hotspot: True → 分阶段热/冷簇轮转 (3阶段)
+            use_hotspot: True → 分阶段热/冷簇轮转
                          False → 全局统一 TASK_PROB
             disable_wct: True → 关闭充电 (消融实验用)
+            hotspot_phases: 按时隙均分的热簇序列。省略时复现原三阶段场景。
+            random_hotspot_phases: 每回合抽取热簇序列与切换时隙。
         """
         self.state_dim = STATE_DIM
         self.action_dim = ACTION_DIM
@@ -49,6 +52,19 @@ class UAVEnv:
         self.use_cvx_alloc = use_cvx_alloc
         self.use_hotspot = use_hotspot
         self.disable_wct = disable_wct
+        self.random_hotspot_phases = random_hotspot_phases
+        if random_hotspot_phases and (not use_hotspot or hotspot_phases is not None):
+            raise ValueError("random_hotspot_phases requires use_hotspot and no fixed hotspot_phases")
+        self._slot_aligned_hotspots = hotspot_phases is not None or random_hotspot_phases
+        self._random_phase_boundaries = None
+        if hotspot_phases is None:
+            hotspot_phases = ((0, 1), (1, 2), (2, 3))
+        else:
+            validate_hotspot_phases(hotspot_phases)
+            if len(hotspot_phases) > self.slot_num:
+                raise ValueError("hotspot_phases cannot exceed the number of slots")
+        self._phase_schedule = tuple(tuple(phase) for phase in hotspot_phases)
+        self.phase_count = len(self._phase_schedule)
 
         self.wct_positions = self._init_wct_positions()
 
@@ -73,6 +89,7 @@ class UAVEnv:
     def reset(self, seed=None):
         if seed is not None:
             self.rng = np.random.RandomState(seed)
+        if seed is not None or self._slot_aligned_hotspots:
             self.current_step = 0
         self.e_battery_uav = np.full(K, E_BATTERY_INIT, dtype=np.float64)
 
@@ -94,13 +111,10 @@ class UAVEnv:
         ], dtype=np.float64)
         self.user_cluster_ids = np.arange(M) % N_CLUSTERS
 
-        # ★ 热/冷簇轮转方案 (3阶段)
-        # 每阶段 2个热簇(0.8), 2个冷簇(0.2), 热簇顺时针旋转
-        self._hotspot_phases = [
-            [0, 1],  # Phase 0: 北+东 热
-            [1, 2],  # Phase 1: 东+南 热
-            [2, 3],  # Phase 2: 南+西 热
-        ]
+        if self.random_hotspot_phases:
+            self._sample_hotspot_phases()
+        else:
+            self._hotspot_phases = [list(phase) for phase in self._phase_schedule]
         self._hot_prob = HOTSPOT_HOT_PROB
         self._cold_prob = HOTSPOT_COLD_PROB
 
@@ -125,21 +139,14 @@ class UAVEnv:
     # ==================================================================
     def _get_obs(self):
         # ★ WCT 距离信息: 每架 UAV 到最近 WCT 的 (归一化距离, 方向x, 方向y)
-        wct_info = np.zeros(3 * K)
-        for k in range(K):
-            best_dist = float('inf')
-            best_dx, best_dy = 0.0, 0.0
-            for j in range(N_WCT):
-                dx = self.wct_positions[j, 0] - self.loc_uav[k, 0]
-                dy = self.wct_positions[j, 1] - self.loc_uav[k, 1]
-                d = math.sqrt(dx*dx + dy*dy)
-                if d < best_dist:
-                    best_dist = d
-                    best_dx, best_dy = dx, dy
-            norm = max(best_dist, 1e-6)
-            wct_info[3*k] = best_dist / GROUND_LENGTH   # 归一化距离
-            wct_info[3*k+1] = best_dx / norm             # 方向 x
-            wct_info[3*k+2] = best_dy / norm             # 方向 y
+        wct_info = np.zeros((K, 3))
+        if not self.disable_wct and len(self.wct_positions):
+            offsets = self.wct_positions[None, :, :] - self.loc_uav[:, None, :]
+            distances = np.linalg.norm(offsets, axis=2)
+            nearest = distances.argmin(axis=1)
+            distance = distances[np.arange(K), nearest]
+            wct_info[:, 0] = distance / GROUND_LENGTH
+            wct_info[:, 1:] = offsets[np.arange(K), nearest] / np.maximum(distance[:, None], 1e-6)
 
         state = np.concatenate([
             self.e_battery_uav,
@@ -147,7 +154,7 @@ class UAVEnv:
             self.loc_ue.flatten(),
             self.task_list,
             self.active_mask.astype(np.float64),
-            wct_info,                                    # ★ WCT 几何线索
+            wct_info.ravel(),                            # ★ WCT 几何线索
             [self.current_step / max(SLOT_NUM, 1)],
         ])
         assert state.shape[0] == STATE_DIM, \
@@ -355,6 +362,9 @@ class UAVEnv:
             return {'feasible': True, 'phase': None, 'energy_ok': energy_ok,
                     'battery_postflight': battery_postflight,
                     'battery_end': np.minimum(E_BATTERY_INIT, service_end)}
+        active_hotspot_mask = self.active_mask & self._hot_users
+        served = self.active_mask & (association >= 0) & (offload_ratios > 1e-10)
+        offloaded_bits = np.where(served, self.task_list * offload_ratios, 0.0)
         # Constant phase-average net power: endpoints suffice in this model.
         self.e_battery_uav = np.minimum(E_BATTERY_INIT, service_end)
 
@@ -388,8 +398,14 @@ class UAVEnv:
         any_dead = not all(energy_ok)
 
         # ---- 8. UE 更新 ----
-        self._update_ue()
-        self.current_step += 1
+        if self._slot_aligned_hotspots:
+            # Sample the next observation's tasks using the slot that will serve them.
+            self.current_step += 1
+            self._update_ue()
+        else:
+            # Preserve the sampling order used by the original three-phase checkpoints.
+            self._update_ue()
+            self.current_step += 1
 
         # ---- 9. 日志 ----
         self.trajectory_log.append(self.loc_uav.copy())
@@ -414,6 +430,8 @@ class UAVEnv:
             'charge_power': charge_power,
             'energy_in': energy_in,
             'energy_out': energy_out,
+            'active_hotspot_mask': active_hotspot_mask,
+            'offloaded_bits': offloaded_bits,
             'battery_start': battery_start,
             'battery_postflight': battery_postflight,
             'comp_energy': comp_energy,
@@ -443,6 +461,10 @@ class UAVEnv:
             'rho_mean': 0.0, 'eta_E': 0.0,
             'charge_power': np.zeros(K), 'energy_in': np.zeros(K),
             'energy_out': np.zeros(K),
+            'battery_start': self.e_battery_uav.copy(),
+            'battery_postflight': self.e_battery_uav.copy(),
+            'active_hotspot_mask': self.active_mask & self._hot_users,
+            'offloaded_bits': np.zeros(M),
             'candidate_energy': diagnostics,
         }
         self.trajectory_log.append(self.loc_uav.copy())
@@ -459,23 +481,23 @@ class UAVEnv:
     # WCT 充电 (eq.9-14)
     # ==================================================================
     def _compute_charging(self, uav_locs):
-        if self.disable_wct:
+        if self.disable_wct or not len(self.wct_positions):
             return np.zeros(K)
-        p_matrix = np.zeros((N_WCT, K))
-        for j in range(N_WCT):
+        p_matrix = np.zeros((len(self.wct_positions), K))
+        for j, station in enumerate(self.wct_positions):
             for k in range(K):
-                dx = uav_locs[k, 0] - self.wct_positions[j, 0]
-                dy = uav_locs[k, 1] - self.wct_positions[j, 1]
+                dx = uav_locs[k, 0] - station[0]
+                dy = uav_locs[k, 1] - station[1]
                 dz = H - H_WCT
                 l_jk = math.sqrt(dx*dx + dy*dy + dz*dz)
                 if l_jk <= L_C:
                     p_matrix[j, k] = ETA_WCT / (THETA_WCT * l_jk + MU_WCT) ** 2
 
         # WCT 输出约束
-        for j in range(N_WCT):
-            total_out_j = np.sum(p_matrix[j, :])
+        for station_power in p_matrix:
+            total_out_j = np.sum(station_power)
             if total_out_j > P_MAX_WCT:
-                p_matrix[j, :] *= P_MAX_WCT / total_out_j
+                station_power *= P_MAX_WCT / total_out_j
 
         # 汇总 + UAV 接收上限
         return np.minimum(np.sum(p_matrix, axis=0), P_TH)
@@ -675,27 +697,39 @@ class UAVEnv:
 
         return b_alloc
 
+    def _sample_hotspot_phases(self):
+        max_phases = min(3, self.slot_num)
+        self.phase_count = self.rng.randint(min(2, max_phases), max_phases + 1)
+        start = self.rng.randint(N_CLUSTERS)
+        # Two-phase training uses disjoint pairs. Three phases rotate in either direction.
+        stride = self.rng.choice((-1, 1)) if self.phase_count == 3 else N_CLUSTERS // 2
+        starts = (start + stride * np.arange(self.phase_count)) % N_CLUSTERS
+        self._hotspot_phases = [[int(c), int((c + 1) % N_CLUSTERS)] for c in starts]
+        boundaries = self.rng.choice(np.arange(1, self.slot_num), self.phase_count - 1, replace=False)
+        self._random_phase_boundaries = np.sort(boundaries)
+
+    def phase_snapshot_steps(self):
+        if self._random_phase_boundaries is not None:
+            edges = (0, *self._random_phase_boundaries, self.slot_num)
+            return {int((lo + hi) // 2) for lo, hi in zip(edges, edges[1:])}
+        phase_length = self.slot_num / self.phase_count
+        return {min(int(phase_length * (i + 0.5)), self.slot_num - 1)
+                for i in range(self.phase_count)}
+
     def _get_current_phase(self):
-        """将 episode 均分为3阶段 (自适应 SLOT_NUM)."""
-        third = self.slot_num / 3
-        if self.current_step < third:
-            return 0
-        elif self.current_step < 2 * third:
-            return 1
-        else:
-            return 2
+        """Zero-based phase at the current slot boundary."""
+        if self._random_phase_boundaries is not None:
+            return int(np.searchsorted(self._random_phase_boundaries, self.current_step, side='right'))
+        return min(self.current_step * self.phase_count // self.slot_num, self.phase_count - 1)
 
     def _generate_tasks(self):
-        """根据热点模式生成任务: 热簇0.8到达率, 冷簇0.2."""
+        """Sample individual arrivals using this phase's hot/cold probabilities."""
         if self.use_hotspot:
             phase = self._get_current_phase()
-            hot_clusters = set(self._hotspot_phases[phase])
-            probs = np.array([
-                self._hot_prob if self.user_cluster_ids[i] in hot_clusters
-                else self._cold_prob
-                for i in range(M)
-            ])
+            self._hot_users = np.isin(self.user_cluster_ids, self._hotspot_phases[phase])
+            probs = np.where(self._hot_users, self._hot_prob, self._cold_prob)
         else:
+            self._hot_users = np.zeros(M, dtype=bool)
             probs = np.full(M, TASK_PROB)
 
         self.active_mask = self.rng.random(M) < probs

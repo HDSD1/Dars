@@ -1,0 +1,8 @@
+name: dars-local-demand-users15
+scenario: hotspot-random-phases
+eval_scenario: hotspot-ccw-two-phase
+algorithms: [dars_local_demand]
+seeds: [42]
+episodes: 10000
+cases:
+  users-15: {K: 2, M: 15, HOTSPOT_HOT_PROB: 0.9, HOTSPOT_COLD_PROB: 0.1}

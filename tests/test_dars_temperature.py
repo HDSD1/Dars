@@ -13,7 +13,7 @@ def test_phase_aware_temperature_increases_alpha_under_high_surprise():
     # Set log_prob in the regime where -target_entropy > H > -target_entropy / boost
     # i.e. log_prob around 0.5 * ACTION_DIM -> positive log_prob + dynamic_target_entropy
     # only when dynamic_target_entropy is raised (less negative) by surprise.
-    log_prob = torch.full((16, 1), 0.5 * ACTION_DIM, dtype=torch.float32)
+    log_prob = agent.log_alpha.new_full((16, 1), 0.5 * ACTION_DIM)
 
     def alpha_step_delta(surprise_val):
         local_agent = PERSACAgent(s_dim=STATE_DIM, a_dim=ACTION_DIM)

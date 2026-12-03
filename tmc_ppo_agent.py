@@ -187,6 +187,12 @@ class TMCPPOAgent:
         self.ou_noise = type('', (), {'reset': lambda s: None})()
         self.buffer = self.episode_buffer
 
+    @torch.no_grad()
+    def deterministic_action(self, state):
+        tensor = torch.as_tensor(state, dtype=torch.float32, device=DEVICE).unsqueeze(0)
+        mean, _ = self.ac(tensor)
+        return mean[0].clamp(*ACTION_BOUND).cpu().numpy()
+
     def select_action(self, state, noise_std=0.0, **kw):
         state_tensor = torch.FloatTensor(state).unsqueeze(0).to(DEVICE)
         with torch.no_grad():

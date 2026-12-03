@@ -22,7 +22,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT_ROOT))
 
 from config import ACTION_DIM, K, M, STATE_DIM
-from DARS import SACActor, decompose_state
+from DARS import SACActor
 from UAV_env import UAVEnv
 from state_normalization import StateNormalization
 
@@ -50,10 +50,11 @@ def load_actor(checkpoint_path: Path, device: torch.device) -> SACActor:
     if not isinstance(checkpoint, dict) or "actor" not in checkpoint:
         raise ValueError("Checkpoint must contain an 'actor' state dictionary")
 
+    weights = checkpoint["actor"]
     actor = SACActor(STATE_DIM, ACTION_DIM).to(device)
     # Strict loading prevents an incompatible action head or model version from
     # silently being evaluated as if it were the paper-version policy.
-    actor.load_state_dict(checkpoint["actor"], strict=True)
+    actor.load_state_dict(weights, strict=True)
     actor.eval()
     return actor
 
@@ -118,8 +119,8 @@ def run_test(args: argparse.Namespace) -> dict:
         base_actions = actor.deterministic(base_tensor).cpu().numpy()
         permuted_actions = actor.deterministic(perm_tensor).cpu().numpy()
 
-        _, base_user_features = decompose_state(base_tensor)
-        _, perm_user_features = decompose_state(perm_tensor)
+        base_user_features = actor.attention_inputs(base_tensor)
+        perm_user_features = actor.attention_inputs(perm_tensor)
         base_user_embeddings = actor.user_attn(base_user_features).cpu().numpy()
         perm_user_embeddings = actor.user_attn(perm_user_features).cpu().numpy()
 

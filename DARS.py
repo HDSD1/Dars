@@ -36,7 +36,7 @@ import torch.optim as optim
 from torch.distributions import Normal
 
 from config import (
-    K, M, STATE_DIM, ACTION_DIM, ACTION_BOUND,
+    K, M, STATE_DIM, ACTION_DIM, ACTION_BOUND, GROUND_LENGTH, GROUND_WIDTH, R_COV,
     LR_ACTOR, LR_CRITIC, GAMMA, TAU_SOFT,
     MEMORY_CAPACITY, BATCH_SIZE,
     HIDDEN_DIM_1, HIDDEN_DIM_2, GRAD_CLIP,
@@ -52,6 +52,7 @@ LOG_SIG_MIN = -20
 # ★ V4: Task-Demand Attention 参数
 USER_FEAT_DIM = 4           # 每用户特征维度: (loc_x, loc_y, task, active)
 UAV_FEAT_DIM = 6 * K + 1    # UAV 级特征维度: battery(K)+loc(2K)+wct(3K)+time(1)
+DEMAND_SCALE_DIM = 5         # east, north, west, south, total
 
 
 def decompose_state(state):
@@ -77,6 +78,11 @@ def decompose_state(state):
     user_feat = torch.cat([ue_loc, task, active], dim=2)
 
     return uav_feat, user_feat
+
+
+def masked_user_mean(tokens, active):
+    return tokens.masked_fill(~active.unsqueeze(-1), 0).sum(dim=1) / active.sum(
+        dim=1, keepdim=True).clamp_min(1)
 
 
 class UserAttention(nn.Module):
@@ -110,16 +116,27 @@ class UserAttention(nn.Module):
                 nn.init.xavier_uniform_(layer.weight)
                 nn.init.zeros_(layer.bias)
 
-    def forward(self, user_features, return_tokens=False):
+    def forward(self, user_features, return_tokens=False, *, return_weights=False):
         """
         Args:   user_features: (batch, M, 4)
         Returns: 默认返回 (batch, embed_dim) 全局表示；
             return_tokens=True 时返回 (batch, M, embed_dim) 逐用户表示。
+            return_weights=True 时返回逐头注意力矩阵。
         """
+        key_padding_mask = user_features[..., 3] < 0.5
+        # MHA needs at least one unmasked key. Empty rows are zeroed below.
+        safe_mask = key_padding_mask & ~key_padding_mask.all(dim=1, keepdim=True)
         x = self.user_proj(user_features)
-        attn_out, _ = self.mha(x, x, x)
-        attn_out = self.ln(attn_out + x)
-        return attn_out if return_tokens else attn_out.mean(dim=1)
+        attn_out, weights = self.mha(
+            x, x, x, key_padding_mask=safe_mask, need_weights=return_weights,
+            average_attn_weights=False,
+        )
+        if return_weights:
+            return weights.masked_fill(key_padding_mask[:, None, :, None], 0)
+        tokens = self.ln(attn_out + x)
+        if return_tokens:
+            return tokens.masked_fill(key_padding_mask.unsqueeze(-1), 0)
+        return masked_user_mean(tokens, ~key_padding_mask)
 
 
 # ==================================================================
@@ -335,13 +352,32 @@ class PERBufferSAC:
 # ==================================================================
 # ★ V4: Attention-Enhanced SAC Actor
 # ==================================================================
+def local_demand_features(uav_xy, users):
+    """Per-UAV directional means and total demand at coverage and whole-field scales."""
+    offset = users[:, None, :, :2] - uav_xy[:, :, None, :]
+    radius = max(R_COV, 1e-6)
+    coverage_scale = offset.new_tensor((GROUND_LENGTH / radius, GROUND_WIDTH / radius))
+    near_distance_sq = (offset * coverage_scale).square().sum(dim=-1)
+    covered = (R_COV >= 0) & (near_distance_sq <= (R_COV / radius) ** 2)
+    covered_elsewhere = covered.sum(dim=1, keepdim=True) - covered.long() > 0
+    active_tasks = users[:, None, :, 2].masked_fill(users[:, None, :, 3] < 0.5, 0)
+    demand = torch.where(covered_elsewhere, 0.25 * active_tasks, active_tasks)
+    # The offsets are already normalized by field length and width.
+    decay_sq = torch.stack((near_distance_sq, offset.square().sum(dim=-1)), dim=-1)
+    weights = demand.unsqueeze(-1) / (1.0 + decay_sq)
+    total = weights.sum(dim=2).unsqueeze(-1)
+    direction = torch.cat([offset.clamp_min(0), (-offset).clamp_min(0)], dim=-1)
+    mean_offset = (direction.unsqueeze(-2) * weights.unsqueeze(-1)).sum(dim=2) / total.clamp_min(1e-6)
+    return torch.cat([mean_offset, total / users.shape[1]], dim=-1).flatten(2)
+
+
 class SACActor(nn.Module):
     """★ V4: Attention-Enhanced Actor.
 
     全局上下文用于 UAV 动作；逐用户表示与全局上下文拼接后，
     通过参数共享的卸载头产生对应用户的动作分布。
     """
-    def __init__(self, s_dim, a_dim):
+    def __init__(self, s_dim, a_dim, *, local_demand=True):
         super().__init__()
         if a_dim != 3 * K + M:
             raise ValueError("SACActor requires action layout [3K movement, M offloading]")
@@ -358,6 +394,11 @@ class SACActor(nn.Module):
         self.offload_mean_head = nn.Linear(ATTENTION_EMBED_DIM, 1)
         self.offload_log_std_head = nn.Linear(ATTENTION_EMBED_DIM, 1)
         self._init_weights()
+        # Zero initialization preserves the original actor, critic initialization and RNG stream.
+        self.local_motion_weight = (
+            nn.Parameter(torch.zeros(HIDDEN_DIM_2, 2 * DEMAND_SCALE_DIM * K))
+            if local_demand else None
+        )
 
     def _init_weights(self):
         for layer in [self.fc1, self.fc2, self.offload_fc]:
@@ -368,20 +409,39 @@ class SACActor(nn.Module):
             nn.init.uniform_(layer.weight, -3e-3, 3e-3)
             nn.init.zeros_(layer.bias)
 
-    def _encode(self, state):
-        uav_feat, user_feat = decompose_state(state)
-        user_tokens = self.user_attn(user_feat, return_tokens=True)
-        return torch.cat([uav_feat, user_tokens.mean(dim=1)], dim=1), user_tokens
+    def _load_from_state_dict(self, state_dict, prefix, *args):
+        first_layer = state_dict.get(prefix + "fc1.weight")
+        if first_layer is not None and first_layer.shape == (HIDDEN_DIM_1, self.fc1.in_features - 1):
+            # Checkpoints saved without time_step insert a zero column at UAV_FEAT_DIM - 1.
+            zero_col = first_layer.new_zeros((HIDDEN_DIM_1, 1))
+            state_dict[prefix + "fc1.weight"] = torch.cat(
+                [first_layer[:, :UAV_FEAT_DIM - 1], zero_col, first_layer[:, UAV_FEAT_DIM - 1:]], dim=1)
+        motion_key = prefix + "local_motion_weight"
+        motion = state_dict.get(motion_key)
+        if (self.local_motion_weight is not None and motion is not None
+                and motion.shape == (HIDDEN_DIM_2, DEMAND_SCALE_DIM * K)):
+            near = motion.reshape(HIDDEN_DIM_2, K, DEMAND_SCALE_DIM)
+            state_dict[motion_key] = torch.cat([near, torch.zeros_like(near)], dim=-1).flatten(1)
+        super()._load_from_state_dict(state_dict, prefix, *args)
 
     def forward(self, state):
-        x, user_tokens = self._encode(state)
+        uav_feat, user_feat = decompose_state(state)
+        user_tokens = self.user_attn(user_feat, return_tokens=True)
+        active = user_feat[..., 3] >= 0.5
+        x = torch.cat([uav_feat, masked_user_mean(user_tokens, active)], dim=1)
         x = torch.relu(self.ln1(self.fc1(x)))
-        x = torch.relu(self.ln2(self.fc2(x)))
+        shared = self.ln2(self.fc2(x))
+        x = torch.relu(shared)
+        motion = x
+        if self.local_motion_weight is not None:
+            uav_xy = state[:, K:3*K].reshape(-1, K, 2)
+            local = local_demand_features(uav_xy, user_feat).flatten(1)
+            motion = torch.relu(shared + F.linear(local, self.local_motion_weight))
         context = x.unsqueeze(1).expand(-1, user_tokens.shape[1], -1)
         offload = torch.relu(self.offload_fc(torch.cat([user_tokens, context], dim=-1)))
-        mean = torch.cat([self.mean_head(x),
+        mean = torch.cat([self.mean_head(motion),
                           self.offload_mean_head(offload).squeeze(-1)], dim=1)
-        log_std = torch.cat([self.log_std_head(x),
+        log_std = torch.cat([self.log_std_head(motion),
                              self.offload_log_std_head(offload).squeeze(-1)], dim=1)
         log_std = log_std.clamp(LOG_SIG_MIN, LOG_SIG_MAX)
         return mean, log_std
@@ -451,12 +511,13 @@ class TwinCritic(nn.Module):
 
     def forward(self, state, action):
         uav_feat, user_feat = decompose_state(state)
+        active = user_feat[..., 3] >= 0.5
         user_tokens = self.user_attn(user_feat, return_tokens=True)
         offload_action = action[:, 3 * K:].unsqueeze(-1)
         user_action_embed = self.user_action_encoder(
-            torch.cat([user_tokens, offload_action], dim=-1)).mean(dim=1)
-        x = torch.cat([uav_feat, user_tokens.mean(dim=1),
-                       user_action_embed, action[:, :3 * K]], dim=1)
+            torch.cat([user_tokens, offload_action], dim=-1))
+        x = torch.cat([uav_feat, masked_user_mean(user_tokens, active),
+                       masked_user_mean(user_action_embed, active), action[:, :3 * K]], dim=1)
         q1 = torch.relu(self.ln1_1(self.fc1_1(x)))
         q1 = torch.relu(self.ln1_2(self.fc1_2(q1)))
         q1 = self.fc1_3(q1)
@@ -489,13 +550,14 @@ class PERSACAgent:
       ④ 延迟 actor 更新 → 减少 PER 方差影响
       ⑤ SAC 专用 PER 超参数 → α↓ β退火↑
     """
-    def __init__(self, s_dim=STATE_DIM, a_dim=ACTION_DIM, *, n_step=None, lambda_surprise=None):
+    def __init__(self, s_dim=STATE_DIM, a_dim=ACTION_DIM, *, n_step=None, lambda_surprise=None,
+                 local_demand=True):
         self.s_dim = s_dim
         self.a_dim = a_dim
         self.learn_step = 0
 
         # 网络
-        self.actor = SACActor(s_dim, a_dim).to(DEVICE)
+        self.actor = SACActor(s_dim, a_dim, local_demand=local_demand).to(DEVICE)
         self.critic = TwinCritic(s_dim, a_dim).to(DEVICE)
         self.critic_target = TwinCritic(s_dim, a_dim).to(DEVICE)
         self.critic_target.load_state_dict(self.critic.state_dict())
@@ -541,10 +603,7 @@ class PERSACAgent:
         tensor = torch.as_tensor(state, dtype=torch.float32, device=DEVICE).unsqueeze(0)
         _, users = decompose_state(tensor)
         with torch.no_grad():
-            embedding = attention.user_proj(users)
-            _, weights = attention.mha(
-                embedding, embedding, embedding, need_weights=True, average_attn_weights=False,
-            )
+            weights = attention(users, return_weights=True)
         return weights.squeeze(0).cpu().numpy()
 
     def store(self, s, a, r, s_, done):

@@ -50,7 +50,8 @@ python experiment.py --runs-dir results run configs/experiments/comparison.yaml
 
 | `--algo` 名称 | 配置含义 |
 |---|---|
-| `dars` | 完整方法 |
+| `dars` | 双置换等变 DARS，共享逐机运动头和逐用户卸载头，默认六步回报 |
+| `dars_local_demand` | `dars` 的兼容算法名，两者使用同一架构 |
 | `no_atten` | 去掉用户注意力 |
 | `per_sac_cvx_no_surprise` | 去掉奖励偏差优先级，保留 TD-error PER |
 | `per_sac_cvx_1step` | 使用单步回报 |
@@ -59,6 +60,12 @@ python experiment.py --runs-dir results run configs/experiments/comparison.yaml
 ```powershell
 # 在同一热点场景下批量对比完整方法和四个消融变体
 python experiment.py --runs-dir results run configs/experiments/ablation.yaml
+
+# 15 用户，随机热点训练 10,000 回合，种子 42，在固定逆时针热点上评估
+& 'D:\PythonEnvs\torch\python.exe' experiment.py --runs-dir results/dars-local-demand-users15 run configs/experiments/dars-local-demand-users15.yaml
+
+# 15 用户，在固定逆时针热点上训练和评估的对照实验
+& 'D:\PythonEnvs\torch\python.exe' experiment.py --runs-dir results/dars-local-demand-users15 run configs/experiments/dars-users15-ccw2.yaml
 
 # 单独训练去掉注意力的变体
 python experiment.py --runs-dir results train --algo no_atten --scenario hotspot --episodes 5000 --seed 42
@@ -75,9 +82,9 @@ python experiment.py --runs-dir results run configs/experiments/scenario-compari
 python experiment.py plan configs/experiments/user-count-sweep.yaml
 ```
 
-- `configs/scenarios/` 存放场景预设。内置 `hotspot`、`uniform` 和 `hotspot-nowct`。在预设的 `parameters` 中添加 `K`、`M`、`E_BATTERY_INIT` 或其他场景参数。场地大小、时隙数和网络维度会随相关参数重新计算。
+- `configs/scenarios/` 存放场景预设。`hotspot-random-phases` 每回合抽取阶段数、热簇和切换时隙。`hotspot-ccw-two-phase` 在回合中点从西北、东北两个热簇切换到西北、西南。另有 `hotspot`、`uniform` 和 `hotspot-nowct`。在预设的 `parameters` 中添加 `K`、`M`、`E_BATTERY_INIT` 或其他场景参数。场地大小、时隙数和网络维度会随相关参数重新计算。
 - `configs/algorithms/` 存放超参数预设。可以新建 `dars-n5.yaml`，将下面的内容写进去，再用 `--algo dars-n5` 或加到实验文件的 `algorithms`。新增算法实现后，在 `src/dars/agents.py` 注册工厂。
-- `configs/experiments/` 定义实验矩阵。组合可以直接覆盖参数，也可以使用 `scenario` 和 `parameters` 引用不同场景。单轴扫参设置 `sweep_axis` 即可用参数值作图。实验文件可以指定共同的 `eval_seeds`，默认为 10000 到 10049。
+- `configs/experiments/` 定义实验矩阵。组合可以直接覆盖参数，也可以使用 `scenario` 和 `parameters` 引用不同场景。`eval_scenario` 为同一个训练后模型指定评估场景，沿用训练解析后的环境参数。命令行对应 `train --eval-scenario`。单轴扫参设置 `sweep_axis` 即可用参数值作图。实验文件可以指定共同的 `eval_seeds`，默认为 10000 到 10049。
 
 ```yaml
 agent: dars
@@ -101,9 +108,16 @@ results/<批次>/<组合>/<算法>/seed-<种子>/attempt-001/
   train.csv / train.log  逐回合训练指标和终端日志
   eval.csv               共享评估种子的逐回合指标
   traces.npz             首个评估种子的轨迹、电量、关联和可用的注意力
-  model.pth              可训练算法的模型权重
+  model.pth              最后一回合的权重，用于生成 eval.csv
+  best_model.pth         训练场景固定验证集选出的权重，首次有效验证后生成
   figures/               轨迹、电量和可用的注意力图，均有 PNG 和 PDF
 ```
+
+DARS 默认在首回合到末回合之间按余弦曲线将 Actor 和 Critic 学习率降至各自初始值的 10%。可用 `--hparam DARS_COSINE_LR=false` 复现实验所用的固定学习率设置。
+
+训练经过预热并开始更新后，每 `max(50, 总回合数 // 20)` 回合及最后一回合，在训练场景的 5 个固定独立种子上验证。依次比较完整回合率、平均 SLRR 和平均奖励，完全相同时保留较早的候选。`run.json` 记录各次验证成绩、最优回合和权重摘要。正式评估使用的权重文件及 SHA-256 同时记录在 `run.json` 和 `config.resolved.json` 中。
+
+`eval.csv` 按评估回合记录 `hotspot_coverage`、`energy_efficiency_mb_per_kj`、`eta_e` 和 `decision_time_ms`。覆盖率按回合统计至少成功卸载一次部分任务的活跃热簇用户时隙占比。能效使用实际完成的卸载 Mbits 除以无人机总耗能 kJ，回收率使用总收集能量除以总耗能。分母为零时三个比率均记为 0。决策时间是每时隙 `select_action()` 的平均用时。汇总文件给出各项指标的回合均值和跨训练种子统计。
 
 ```powershell
 # 将下方字符串替换为控制台打印的 BATCH 值

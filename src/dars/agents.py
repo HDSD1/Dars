@@ -130,6 +130,7 @@ def create_half_offload():
 
 # ---- 本文方法 (Attention-PER-SAC+CVX) ----
 @register_algo('dars')
+@register_algo('dars_local_demand')
 @register_algo('per_sac_cvx')
 def create_per_sac_cvx():
     from DARS import PERSACAgent

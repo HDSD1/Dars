@@ -9,8 +9,7 @@
 import numpy as np
 import math
 from config import (
-    K, M, H, N_WCT, STATE_DIM, ACTION_DIM, ACTION_BOUND,
-    GROUND_LENGTH, GROUND_WIDTH, E_BATTERY_INIT,
+    K, M, STATE_DIM, ACTION_DIM, ACTION_BOUND, WCT_POSITIONS, E_BATTERY_INIT,
 )
 
 
@@ -23,13 +22,7 @@ class GreedyAgent:
         self.a_dim = a_dim
         self.battery_threshold = battery_threshold
         self.offload_ratio = offload_ratio
-        # WCT 位置 (四象限中心)
-        self.wct_positions = np.array([
-            [GROUND_LENGTH / 4, GROUND_WIDTH / 4],
-            [3 * GROUND_LENGTH / 4, GROUND_WIDTH / 4],
-            [GROUND_LENGTH / 4, 3 * GROUND_WIDTH / 4],
-            [3 * GROUND_LENGTH / 4, 3 * GROUND_WIDTH / 4],
-        ])
+        self.wct_positions = WCT_POSITIONS
         # 接口兼容
         self.ou_noise = type('', (), {'reset': lambda s: None})()
         self.buffer = type('', (), {'ready': lambda s, b: False})()
@@ -67,7 +60,7 @@ class GreedyAgent:
         for k in range(K):
             batt_ratio = battery[k] / E_BATTERY_INIT if E_BATTERY_INIT > 0 else 1.0
 
-            if batt_ratio <= self.battery_threshold:
+            if len(self.wct_positions) and batt_ratio <= self.battery_threshold:
                 # 低电量 → 飞向最近 WCT
                 target = self._find_nearest_wct(uav_pos[k])
             else:

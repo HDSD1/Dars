@@ -1,0 +1,6 @@
+environment:
+  use_hotspot: true
+  disable_wct: false
+  # Cluster IDs: NW=0, NE=1, SE=2, SW=3.
+  hotspot_phases: [[0, 1], [0, 3]]
+parameters: {}

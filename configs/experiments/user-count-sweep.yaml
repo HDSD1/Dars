@@ -1,8 +1,8 @@
 name: user-count-sweep
 scenario: hotspot
 algorithms: [dars, esac_per_cvx, sac_cvx, td3_cvx, maddpg_cvx]
-seeds: [42]
-episodes: 15000
+seeds: [42, 43, 44]
+episodes: 6000
 sweep_axis: M
 cases:
   users-15: {K: 2, M: 15, HOTSPOT_HOT_PROB: 0.9, HOTSPOT_COLD_PROB: 0.1}

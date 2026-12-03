@@ -170,6 +170,7 @@ BATTERY_LOW_THRESHOLD = 0.3   # 低电量阈值 (30%)
 SEED = 42
 
 # DARS-specific defaults.
+DARS_COSINE_LR = False
 N_STEP = 3
 LAMBDA_SURPRISE = 0.3
 ATTENTION_EMBED_DIM = 64
@@ -183,6 +184,35 @@ REWARD_EMA_DECAY = 0.995
 ACTOR_DELAY = 2
 
 
+def validate_hotspot_phases(phases):
+    """Validate the ordered hot-cluster IDs for equally spaced workload phases."""
+    if not isinstance(phases, (list, tuple)) or not phases:
+        raise ValueError("hotspot_phases must contain at least one phase")
+    for phase in phases:
+        if not isinstance(phase, (list, tuple)) or not phase:
+            raise ValueError("Each hotspot phase must contain at least one cluster ID")
+        if any(type(i) is not int or not 0 <= i < N_CLUSTERS for i in phase):
+            raise ValueError(f"Hot-cluster IDs must be integers in [0, {N_CLUSTERS - 1}]")
+        if len(set(phase)) != len(phase):
+            raise ValueError("Each hot-cluster ID must be unique within a phase")
+
+
+def wct_layout(count, length, width):
+    """Return station coordinates in metres, ordered as in historical four-station runs."""
+    quadrants = [(0.25, 0.25), (0.75, 0.25), (0.25, 0.75), (0.75, 0.75)]
+    if count == 1:
+        positions = [(0.5, 0.5)]
+    elif count == 2:
+        positions = [quadrants[0], quadrants[3]]
+    elif 0 <= count <= 4:
+        positions = quadrants[:count]
+    else:
+        # Equally spaced sites on a centred ellipse in rectangular maps.
+        angles = np.linspace(0, 2 * np.pi, count, endpoint=False)
+        positions = zip(0.5 + 0.25 * np.cos(angles), 0.5 + 0.25 * np.sin(angles))
+    return [[float(x * length), float(y * width)] for x, y in positions]
+
+
 def derive_parameters(values):
     k, m = values["K"], values["M"]
     length, width = values["GROUND_LENGTH"], values["GROUND_WIDTH"]
@@ -193,8 +223,7 @@ def derive_parameters(values):
         "MU_LOS": 10 ** (values["MU_LOS_DB"] / 10),
         "MU_NLOS": 10 ** (values["MU_NLOS_DB"] / 10),
         "ALPHA0": (values["C_LIGHT"] / (4 * np.pi * values["FC"])) ** 2,
-        "WCT_POSITIONS": [[length * x, width * y]
-                          for y in (0.25, 0.75) for x in (0.25, 0.75)],
+        "WCT_POSITIONS": wct_layout(values["N_WCT"], length, width),
         "ACTION_DIM": 3 * k + m,
         "STATE_DIM": 6 * k + 4 * m + 1,
         "REWARD_BATTERY_PENALTY_EFFECTIVE": values["REWARD_BATTERY_PENALTY"] * m / 15.0,
@@ -211,9 +240,10 @@ def _configure_process():
             recorded = json.load(handle)["parameters"]
         # Snapshots predating the shield surcharge used zero correction cost.
         recorded.setdefault("REWARD_SHIELD_PENALTY", 0.0)
+        recorded.setdefault("DARS_COSINE_LR", DARS_COSINE_LR)
         parameters.update({key: recorded[key] for key in parameters})
     parameters.update(derive_parameters(parameters))
-    parameters["WCT_POSITIONS"] = np.asarray(parameters["WCT_POSITIONS"], dtype=np.float64)
+    parameters["WCT_POSITIONS"] = np.asarray(parameters["WCT_POSITIONS"], dtype=np.float64).reshape(-1, 2)
     globals().update(parameters)
 
 

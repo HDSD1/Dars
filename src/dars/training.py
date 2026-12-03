@@ -1,8 +1,10 @@
 """Shared training loop used by the legacy CLI and isolated experiment workers."""
 
+import hashlib
 import json
 import os
 from pathlib import Path
+import random
 import time
 
 import numpy as np
@@ -15,9 +17,46 @@ from config import (
 from UAV_env import UAVEnv
 from state_normalization import StateNormalization
 from src.dars.agents import ALGO_REGISTRY
+from src.dars.configuration import validation_seeds
+from src.dars.evaluation import evaluate
+from src.dars.records import write_json
 
 
 LEGACY_RESULTS = Path(__file__).resolve().parents[2] / "results"
+
+
+def _episode_seed(rng, held_out):
+    seed = int(rng.integers(2**32))
+    while seed in held_out:
+        seed = int(rng.integers(2**32))
+    return seed
+
+
+def _validation_score(agent, normalizer, training_environment, seeds):
+    # The shared evaluator and some policy implementations use global RNGs.
+    # Validation must leave subsequent exploration and replay samples untouched.
+    python_state, numpy_state = random.getstate(), np.random.get_state()
+    devices = list(range(torch.cuda.device_count())) if torch.cuda.is_initialized() else []
+    try:
+        with torch.random.fork_rng(devices=devices):
+            rows, _ = evaluate(agent, normalizer, training_environment, seeds,
+                               action_fn=getattr(agent, "deterministic_action", None))
+    finally:
+        random.setstate(python_state)
+        np.random.set_state(numpy_state)
+    return tuple(float(np.mean([row[key] for row in rows])) for key in ("completed", "rho", "reward"))
+
+
+def _save_model(agent, path):
+    # Publish only a complete checkpoint without TemporaryDirectory's 0o700 Windows DACL.
+    staged = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    try:
+        agent.save(str(staged))
+        digest = hashlib.sha256(staged.read_bytes()).hexdigest()
+        staged.replace(path)
+    finally:
+        staged.unlink(missing_ok=True)
+    return digest
 
 
 def run_experiment(algo_name, n_episodes, seed, tag='default',
@@ -40,8 +79,16 @@ def _run_experiment(algo_name, n_episodes, seed, tag, use_hotspot, disable_wct,
         env_kwargs['use_hotspot'] = True
     if disable_wct:
         env_kwargs['disable_wct'] = True
+    snapshot = recorder.snapshot if recorder is not None else {}
+    eval_seeds = snapshot.get("eval_seeds", list(range(10000, 10050)))
+    val_seeds = snapshot.get("validation_seeds") or validation_seeds([seed], eval_seeds)
+    test_seeds = set(eval_seeds) | set(range(10000, 10050))
+    if not set(val_seeds).isdisjoint(test_seeds | {seed}):
+        raise ValueError("validation seeds must be disjoint from training and test seeds")
+    held_out = set(val_seeds) | test_seeds
     if recorder is not None:
         # Preserve the allocation mode supplied by the algorithm factory.
+        factory_env_kwargs = env_kwargs.copy()
         env_kwargs.update(recorder.snapshot["environment"])
         episode_rng = np.random.default_rng(seed)
     env = UAVEnv(**env_kwargs)
@@ -69,6 +116,17 @@ def _run_experiment(algo_name, n_episodes, seed, tag, use_hotspot, disable_wct,
     else:
         result_dir = recorder.directory
         tag = recorder.snapshot["case"]
+    validation_interval = max(50, n_episodes // 20)
+    best_score = None
+    best_path = result_dir / ("best_model.pth" if recorder else f"{algo_name}_best_model.pth")
+    selection = {
+        "validation_scenario": snapshot.get("scenario"), "validation_seeds": val_seeds,
+        "validation_interval": validation_interval, "validation_history": [],
+        "selection_criteria": ["completed_rate", "mean_rho", "mean_reward"],
+        "best_episode": None, "best_val_completed_rate": None, "best_val_rho": None,
+        "best_val_reward": None, "best_model_file": None, "best_model_sha256": None,
+    }
+    step_lr = getattr(agent, "step_lr", None)
     t_start = time.time()
 
     print(f"\n{'='*58}")
@@ -77,7 +135,9 @@ def _run_experiment(algo_name, n_episodes, seed, tag, use_hotspot, disable_wct,
     print(f"{'='*58}")
 
     for ep in range(n_episodes):
-        episode_seed = int(episode_rng.integers(2**32)) if recorder is not None else None
+        if needs_training and step_lr is not None:
+            step_lr(ep / max(1, n_episodes - 1))
+        episode_seed = _episode_seed(episode_rng, held_out) if recorder is not None else None
         state = env.reset(seed=episode_seed)
         ep_updates = ep_interventions = ep_failures = 0
         if hasattr(agent, 'ou_noise'):
@@ -165,6 +225,23 @@ def _run_experiment(algo_name, n_episodes, seed, tag, use_hotspot, disable_wct,
             if needs_training and (ep + 1) % 250 == 0:
                 agent.save(str(recorder.directory / "checkpoint.pth"))
 
+        episode = ep + 1
+        if needs_training and learning_updates and total_steps > actual_warmup_steps and (
+                episode % validation_interval == 0 or episode == n_episodes):
+            score = _validation_score(agent, normalizer, env_kwargs, val_seeds)
+            completed_rate, rho, reward = score
+            selection["validation_history"].append({
+                "episode": episode, "completed_rate": completed_rate, "mean_rho": rho, "mean_reward": reward,
+            })
+            if best_score is None or score > best_score:
+                digest = _save_model(agent, best_path)
+                best_score = score
+                selection.update(best_episode=episode, best_val_completed_rate=completed_rate,
+                                 best_val_rho=rho, best_val_reward=reward,
+                                 best_model_file=best_path.name, best_model_sha256=digest)
+            if recorder is not None:
+                recorder.set_state("running", **selection)
+
         if (ep + 1) % min(50, max(1, n_episodes // 10)) == 0 or ep == 0:
             r50 = np.mean(ep_rewards[-50:]) if len(ep_rewards) >= 50 else np.mean(ep_rewards)
             rho50 = np.mean(avg_rhos[-50:]) if len(avg_rhos) >= 50 else np.mean(avg_rhos)
@@ -189,13 +266,29 @@ def _run_experiment(algo_name, n_episodes, seed, tag, use_hotspot, disable_wct,
     total_time = time.time() - t_start
     print(f"  [{algo_name}] Done! {total_time:.0f}s ({total_time/60:.1f}min)")
     if recorder is not None:
-        from src.dars.evaluation import evaluate
-
         if needs_training:
-            agent.save(str(recorder.directory / "model.pth"))
-        eval_seeds = recorder.snapshot["eval_seeds"]
+            last_model = result_dir / "last_model.pth"
+            last_digest = _save_model(agent, last_model)
+            selected_model = best_path if best_path.is_file() else last_model
+            selected_episode = selection["best_episode"] or n_episodes
+            # Every trainable method is evaluated from its held-out-validation
+            # winner. Keep the final training weights independently for audit.
+            agent.load(str(selected_model))
+            model = result_dir / "model.pth"
+            digest = _save_model(agent, model)
+            provenance = {
+                "eval_model_file": model.name, "eval_model_sha256": digest,
+                "eval_model_episode": selected_episode,
+                "last_model_file": last_model.name, "last_model_sha256": last_digest,
+                "best_model_file": selection["best_model_file"],
+                "best_model_sha256": selection["best_model_sha256"],
+            }
+            recorder.snapshot.update(provenance)
+            write_json(recorder.snapshot_path, recorder.snapshot)
+            recorder.set_state("running", **(selection | provenance))
+        eval_env_kwargs = factory_env_kwargs | snapshot.get("eval_environment", snapshot["environment"])
         print(f"  [{algo_name}] Evaluating {len(eval_seeds)} episodes...")
-        rows, trace = evaluate(agent, normalizer, env_kwargs, eval_seeds)
+        rows, trace = evaluate(agent, normalizer, eval_env_kwargs, eval_seeds)
         recorder.save_evaluation(rows, trace)
         return {"learning_updates": learning_updates}
 
@@ -251,6 +344,9 @@ def _run_experiment(algo_name, n_episodes, seed, tag, use_hotspot, disable_wct,
              last_battery=last_battery,
              total_time=total_time,
              n_episodes=n_episodes,
+             best_episode=selection["best_episode"] or 0,
+             best_val_rho=selection["best_val_rho"] if best_score else np.nan,
+             validation_seeds=val_seeds,
              seed=seed)
     print(f"  Saved: {save_path}")
 

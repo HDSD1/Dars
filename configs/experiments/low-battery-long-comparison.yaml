@@ -1,0 +1,7 @@
+scenario: low-battery-long
+eval_scenario: low-battery-long-ccw-eval
+algorithms: [dars, esac_per_cvx, sac_cvx, td3_cvx, maddpg_cvx]
+seeds: [42]
+episodes: 4000
+cases:
+  low-bat-m30: {K: 2, M: 30}

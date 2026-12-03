@@ -21,7 +21,7 @@ import torch.nn as nn
 
 from config import (
     K, M, ACTION_DIM, ACTION_BOUND,
-    GROUND_LENGTH, GROUND_WIDTH,
+    GROUND_LENGTH, GROUND_WIDTH, WCT_POSITIONS,
     BATCH_SIZE, GAMMA,
 )
 from ddpg_agent import DDPGAgent, DEVICE
@@ -41,12 +41,7 @@ class KNNDDPGAgent(DDPGAgent):
         self.blend_decay = blend_decay
         self.battery_threshold = battery_threshold
         self._learn_step = 0
-        self.wct_positions_norm = np.array([
-            [0.25, 0.25],
-            [0.75, 0.25],
-            [0.25, 0.75],
-            [0.75, 0.75],
-        ], dtype=np.float64)
+        self.wct_positions_norm = WCT_POSITIONS / [GROUND_LENGTH, GROUND_WIDTH]
 
     def _parse_normalized_state(self, state):
         """Parse the normalized state used by train_unified.py."""
@@ -63,6 +58,8 @@ class KNNDDPGAgent(DDPGAgent):
         return battery_ratio, uav_pos, ue_pos, task_norm, active
 
     def _nearest_wct(self, uav_pos_k):
+        if not len(self.wct_positions_norm):
+            return None, 0.0
         dists = np.linalg.norm(self.wct_positions_norm - uav_pos_k, axis=1)
         idx = int(np.argmin(dists))
         return self.wct_positions_norm[idx], float(dists[idx])
@@ -108,7 +105,7 @@ class KNNDDPGAgent(DDPGAgent):
 
         for k in range(K):
             nearest_wct, dist_to_wct = self._nearest_wct(uav_pos[k])
-            if (battery_ratio[k] <= self.battery_threshold or
+            if nearest_wct is not None and (battery_ratio[k] <= self.battery_threshold or
                     (battery_ratio[k] <= 0.60 and dist_to_wct > 0.24)):
                 target = nearest_wct
                 selected = []

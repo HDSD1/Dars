@@ -33,7 +33,7 @@
 5. 环境检查飞行阶段能量、悬停计算阶段能量和边缘任务的完成期限。原动作不可行时，安全层从有限候选集中选取距离最近的可行动作。训练回放保存策略提出的动作，环境当步返回的 `info` 提供实际执行动作和干预状态。
 6. 环境扣除能耗、计入充电、生成时隙奖励和下一时隙状态。达到回合时隙上限或触发环境终止条件时结束回合。
 
-DARS 将状态拆成无人机全局特征和每个用户的坐标、任务量、活跃标记。多头注意力生成逐用户表示，策略用全局信息决定无人机运动，并用同一个逐用户输出头决定卸载比例。SAC 使用双 Q 网络估计动作价值。默认 `N_STEP=3`，经验回放优先级同时考虑 TD 误差和奖励偏离移动平均的程度，后者的默认权重是 `LAMBDA_SURPRISE=0.3`。
+DARS 的共享运动头根据每架机的电量、最近充电站的相对位置、两个尺度的未覆盖需求和队友相对几何生成动作。整体平移用户、无人机与充电站，运动输出保持一致。共享卸载头使用含最近无人机距离的逐用户注意力表示。重新编号无人机或用户时，对应动作随之重排，双 Q 估值保持一致。DARS 默认采用六步回报，经验回放优先级同时考虑 TD 误差和奖励对移动平均值的偏差，后者的默认权重为 `LAMBDA_SURPRISE=0.3`。
 
 ## 场景与配置
 
@@ -49,7 +49,7 @@ DARS 将状态拆成无人机全局特征和每个用户的坐标、任务量、
 
 | 改动 | 位置 |
 |---|---|
-| 无人机数、用户数、场地、热点概率、电池容量 | `configs/scenarios/*.yaml` 的 `parameters`，或实验 YAML 的 `cases`。 |
+| 无人机数、用户数、充电站数 `N_WCT`、场地、热点概率、电池容量 | `configs/scenarios/*.yaml` 的 `parameters`，或实验 YAML 的 `cases`。单次训练可用 `--set N_WCT=0` 运行无站场景。 |
 | 热点和无线充电开关 | 场景 YAML 的 `environment`，字段为 `use_hotspot`、`disable_wct`。 |
 | 学习率、批量大小、预热步数等共用参数 | 实验 YAML 的 `training`，或单次命令的 `--hparam`。 |
 | 单个算法的参数，如 DARS 的 `N_STEP` | `configs/algorithms/<预设名>.yaml` 的 `parameters`。 |
@@ -145,6 +145,8 @@ $Python = 'D:\PythonEnvs\torch\python.exe'
 
 `eval.csv` 中的 `completed` 在回合达到时隙上限且无安全层搜索失败时为 1，其均值即评估回合完成率。`survival_steps` 记录实际经历的时隙数，`shield_interventions` 和 `shield_failures` 分别记录安全层干预和搜索失败次数。
 
+`min_battery_j` 取所有无人机在时隙开始、飞行后和服务结束时的最低电量。`min_battery_ratio` 为该值除以单机初始电量。首步触发安全层搜索失败时，两列使用当时的实际电量。
+
 ## 进度、出图和补跑
 
 1. 用 `python experiment.py --runs-dir results list` 刷新本地 [结果索引](../results/index.html)。索引可按批次、场景、算法、种子、状态和参数筛选。长训练的即时进度写在当前运行的 `train.csv` 尾行，`run.json` 的时间字段记录状态切换。
@@ -176,6 +178,7 @@ Windows 进入睡眠时训练暂停，恢复后仍由原进程继续执行。确
 | [test_energy_shield.py](../test_energy_shield.py) | 检查安全层候选预演、分阶段能量、期限、边界反射等行为。 |
 | [tests/test_experiment_workflow.py](../tests/test_experiment_workflow.py) | 检查配置解析、场景切换、维度派生和独立环境种子。 |
 | [tools/user_order_permutation_test.py](../tools/user_order_permutation_test.py) | 对指定的 DARS 检查点诊断用户排列改变后策略输出的行为。 |
+| [tools/model_complexity_and_permutation_report.py](../tools/model_complexity_and_permutation_report.py) | 在多组 `K/M` 下检验用户与无人机置换，并测量各算法的参数量和单步策略推理耗时。 |
 
 ```powershell
 & $Python -m unittest test_energy_shield -q

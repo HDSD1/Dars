@@ -1,13 +1,13 @@
 """Load reusable presets and resolve one immutable configuration per run."""
 
-from itertools import product
+from itertools import count, islice, product
 import math
 from pathlib import Path
 import re
 
 import yaml
 
-from config import PARAMETER_DEFAULTS, derive_parameters
+from config import PARAMETER_DEFAULTS, derive_parameters, validate_hotspot_phases
 from src.dars.agents import ALGO_REGISTRY
 
 
@@ -19,7 +19,7 @@ SCENARIO_KEYS = set("""
     MU_LOS_DB MU_NLOS_DB ALPHA_PL FC C_LIGHT BANDWIDTH P_TX SIGMA2 F_UE F_UAV
     KAPPA S_CYCLES V_UE TASK_MIN TASK_MAX TASK_PROB CLUSTER_STD V_CLUSTER
     HOTSPOT_HOT_PROB HOTSPOT_COLD_PROB E_BATTERY_INIT H_WCT ETA_WCT THETA_WCT
-    MU_WCT L_C P_TH P_MAX_WCT
+    MU_WCT L_C P_TH P_MAX_WCT N_WCT
 """.split())
 DARS_KEYS = set("""
     N_STEP LAMBDA_SURPRISE ATTENTION_EMBED_DIM ATTENTION_HEADS ACTOR_DELAY
@@ -27,10 +27,10 @@ DARS_KEYS = set("""
     PER_SAC_MAX_IS_WEIGHT REWARD_EMA_DECAY
 """.split())
 TRAINING_KEYS = set(PARAMETER_DEFAULTS) - SCENARIO_KEYS - {
-    "SEED", "MAX_EPISODES", "N_CLUSTERS", "N_WCT", "ACTION_BOUND"
+    "SEED", "MAX_EPISODES", "N_CLUSTERS", "ACTION_BOUND"
 }
 DARS_METHODS = {
-    "dars", "per_sac_cvx", "att_per_sac_cvx", "no_atten",
+    "dars", "dars_local_demand", "per_sac_cvx", "att_per_sac_cvx", "no_atten",
     "per_sac_cvx_no_surprise", "per_sac_cvx_1step", "per_sac_no_cvx", "att_per_sac_eq",
 }
 
@@ -65,6 +65,10 @@ def parameters(values, allowed, where):
     check_keys(values, allowed, where)
     for key, value in values.items():
         expected = type(PARAMETER_DEFAULTS[key])
+        if expected is bool:
+            if type(value) is not bool:
+                raise ValueError(f"{where}.{key}: expected true or false")
+            continue
         numeric = type(value) in (int, float) and math.isfinite(value)
         if not numeric or (expected is int and type(value) is not int):
             raise ValueError(f"{where}.{key}: expected a finite {expected.__name__}")
@@ -88,14 +92,27 @@ def seeds(values, name):
     return values
 
 
+def validation_seeds(train_seeds, eval_seeds):
+    reserved = set(train_seeds) | set(eval_seeds)
+    return list(islice((seed for seed in count(20000) if seed not in reserved), 5))
+
+
 def scenario_preset(name):
     data = read_yaml(CONFIGS / "scenarios" / f"{slug(name)}.yaml")
     check_keys(data, {"environment", "parameters"}, f"scenario {name}")
     environment = data.get("environment", {})
-    check_keys(environment, {"use_hotspot", "disable_wct"}, f"scenario {name}.environment")
-    if any(type(value) is not bool for value in environment.values()):
-        raise ValueError(f"scenario {name}.environment: expected booleans")
     defaults = {"use_hotspot": True, "disable_wct": False}
+    boolean_flags = {*defaults, "random_hotspot_phases"}
+    check_keys(environment, {*boolean_flags, "hotspot_phases"}, f"scenario {name}.environment")
+    if any(type(environment[key]) is not bool for key in boolean_flags & environment.keys()):
+        raise ValueError(f"scenario {name}.environment: expected boolean flags")
+    if environment.get("random_hotspot_phases", False) and (
+            not environment.get("use_hotspot", True) or "hotspot_phases" in environment):
+        raise ValueError(f"scenario {name}: random_hotspot_phases requires use_hotspot and no fixed hotspot_phases")
+    if "hotspot_phases" in environment:
+        validate_hotspot_phases(environment["hotspot_phases"])
+        if not environment.get("use_hotspot", True):
+            raise ValueError(f"scenario {name}: hotspot_phases requires use_hotspot")
     return defaults | environment, parameters(data.get("parameters", {}), SCENARIO_KEYS, name)
 
 
@@ -110,6 +127,9 @@ def algorithm_preset(name):
     values = parameters(data.get("parameters", {}), allowed, name)
     if agent == "per_sac_cvx_1step":
         values = values | {"N_STEP": 1}
+    if agent in {"sac_cvx", "att_sac_cvx", "esac_per_cvx"}:
+        # These independent learners implement three-step targets internally.
+        values = values | {"N_STEP": 3}
     if agent == "per_sac_cvx_no_surprise":
         values = values | {"LAMBDA_SURPRISE": 0.0}
     return agent, values
@@ -130,6 +150,7 @@ def validate(values):
         if not 0 <= values[key] <= 1:
             raise ValueError(f"{key}: expected a value in [0, 1]")
     positive_integer(values["WARMUP_STEPS"], "WARMUP_STEPS", 0)
+    positive_integer(values["N_WCT"], "N_WCT", 0)
     if values["TASK_MIN"] > values["TASK_MAX"]:
         raise ValueError("TASK_MIN must be <= TASK_MAX")
     if values["BATCH_SIZE"] > values["MEMORY_CAPACITY"]:
@@ -139,17 +160,21 @@ def validate(values):
 
 
 def resolve_experiment(spec):
-    check_keys(spec, {"name", "scenario", "algorithms", "seeds", "episodes", "eval_seeds",
+    check_keys(spec, {"name", "scenario", "eval_scenario", "algorithms", "seeds", "episodes", "eval_seeds",
                       "training", "cases", "sweep_axis", "smooth_window"}, "experiment")
     name = slug(spec.get("name", "experiment"))
     scenario = slug(spec.get("scenario", "hotspot"))
     scenarios = {scenario: scenario_preset(scenario)}
+    eval_scenario = slug(spec["eval_scenario"]) if "eval_scenario" in spec else None
+    if eval_scenario is not None:
+        eval_environment, eval_values = scenario_preset(eval_scenario)
     methods = spec.get("algorithms", ["dars"])
     if not isinstance(methods, list) or not methods or len({slug(m).lower() for m in methods}) != len(methods):
         raise ValueError("algorithms: expected a nonempty list of unique names")
     agents = {method: algorithm_preset(method) for method in methods}
     train_seeds = seeds(spec.get("seeds", [42]), "seeds")
     eval_seeds = seeds(spec.get("eval_seeds", list(range(10000, 10050))), "eval_seeds")
+    val_seeds = validation_seeds(train_seeds, eval_seeds)
     episodes = spec.get("episodes", PARAMETER_DEFAULTS["MAX_EPISODES"])
     window = spec.get("smooth_window", 100)
     positive_integer(episodes, "episodes")
@@ -182,9 +207,19 @@ def resolve_experiment(spec):
         validate(values)
         values.update(derive_parameters(values))
         positive_integer(values["SLOT_NUM"], "derived SLOT_NUM")
-        runs.append({"case": case, "scenario": case_scenario, "overrides": overrides, "algorithm": method,
-                     "agent": agent, "seed": seed, "episodes": episodes, "eval_seeds": eval_seeds,
-                     "environment": environment, "parameters": values})
+        if len(environment.get("hotspot_phases", ())) > values["SLOT_NUM"]:
+            raise ValueError("hotspot_phases cannot exceed the number of slots")
+        run = {"case": case, "scenario": case_scenario, "overrides": overrides, "algorithm": method,
+               "agent": agent, "seed": seed, "episodes": episodes, "eval_seeds": eval_seeds,
+               "validation_seeds": val_seeds,
+               "environment": environment, "parameters": values}
+        if eval_scenario is not None:
+            if len(eval_environment.get("hotspot_phases", ())) > values["SLOT_NUM"]:
+                raise ValueError("eval_scenario hotspot_phases cannot exceed the number of slots")
+            if any(values[key] != value for key, value in eval_values.items()):
+                raise ValueError("eval_scenario preset parameters must match the resolved training parameters")
+            run.update(eval_scenario=eval_scenario, eval_environment=eval_environment)
+        runs.append(run)
     if axis:
         axis_values = [r["parameters"][axis] for r in runs if r["algorithm"] == methods[0]
                        and r["seed"] == train_seeds[0]]

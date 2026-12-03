@@ -15,9 +15,16 @@ METRICS = {
     "delay_s": "Active-user delay (s)",
     "rho": "Delay reduction ratio",
     "completed": "Episode completion rate",
+    "hotspot_coverage": "Hotspot coverage",
+    "energy_efficiency_mb_per_kj": "Energy efficiency (Mbit/kJ)",
+    "eta_e": "Energy recovery ratio",
+    "decision_time_ms": "Mean decision time (ms)",
+    "min_battery_j": "Minimum battery (J)",
+    "min_battery_ratio": "Minimum battery / initial energy",
 }
 METHOD_STYLES = {
     "dars": ("DARS", "#174B8B", "o", "-"),
+    "dars_local_demand": ("DARS + local demand", "#087E83", "D", "--"),
     "per_sac_cvx": ("DARS", "#174B8B", "o", "-"),
     "att_per_sac_cvx": ("DARS", "#174B8B", "o", "-"),
     "sac_cvx": ("SAC + KKT", "#C05D25", "s", "--"),
@@ -159,13 +166,20 @@ def training_figure(plt, output, case, runs, window):
 def evaluation_figure(plt, output, aggregate, sweep_axis):
     if not aggregate:
         return
-    fig, axes = plt.subplots(2, 2, figsize=(9.6, 6.6), layout="constrained")
+    metrics = [(metric, title) for metric, title in METRICS.items()
+               if any(f"{metric}_mean" in row for row in aggregate)]
+    if not metrics:
+        return
+    height = (len(metrics) + 1) // 2
+    fig, axes = plt.subplots(height, 2, figsize=(9.6, 3.3 * height), layout="constrained")
     cases = list(dict.fromkeys(row["case"] for row in aggregate))
     methods = list(dict.fromkeys(row["algorithm"] for row in aggregate))
     bar_width = .8 / len(methods)
-    for ax, (metric, title) in zip(axes.flat, METRICS.items()):
+    for ax, (metric, title) in zip(axes.flat, metrics):
         for i, method in enumerate(methods):
-            rows = [row for row in aggregate if row["algorithm"] == method]
+            rows = [row for row in aggregate if row["algorithm"] == method and f"{metric}_mean" in row]
+            if not rows:
+                continue
             name, color, marker, line = style(method)
             y = [row[f"{metric}_mean"] for row in rows]
             errors = [row[f"{metric}_sd"] or 0.0 for row in rows]
@@ -183,9 +197,11 @@ def evaluation_figure(plt, output, aggregate, sweep_axis):
             ax.grid(axis="y", alpha=.18)
             if sweep_axis:
                 ax.set_xlabel(sweep_axis)
-        if metric == "completed":
+        if metric in {"completed", "hotspot_coverage"}:
             ax.set_ylim(0, max(1.06, ax.get_ylim()[1]))
-    axes[0, 0].legend(fontsize=8)
+    for ax in list(axes.flat)[len(metrics):]:
+        ax.set_visible(False)
+    axes.flat[0].legend(fontsize=8)
     fig.suptitle("Evaluation on shared scenario seeds · mean ± seed SD")
     save_figure(plt, fig, output, "evaluation")
 
@@ -203,7 +219,7 @@ def trace_figures(plt, directory, config):
     label = f"{style(config['algorithm'])[0]} · {config['case']} · eval seed {seed}"
     fig, ax = plt.subplots(figsize=(5.3, 4.7), layout="constrained")
     ax.scatter(*users[0].T, s=10, color="#7D8B9A", label="Initial users")
-    if not config["environment"]["disable_wct"]:
+    if len(station) and not config.get("eval_environment", config["environment"])["disable_wct"]:
         ax.scatter(*station.T, s=55, marker="P", color="#D28C3C", label="WCT")
     for k in range(uav.shape[1]):
         ax.plot(*uav[:, k].T, linewidth=1.5, label=f"UAV {k + 1}")
@@ -267,8 +283,11 @@ def generate_report(batch):
         directory, config, state = selected[key]
         training, evaluation = read_csv(directory / "train.csv"), read_csv(directory / "eval.csv")
         runs.append((directory, config, state, training, evaluation))
-        means = {metric: float(np.mean([float(row[metric]) for row in evaluation]))
-                 for metric in METRICS}
+        means = {}
+        for metric in METRICS:
+            values = [float(row[metric]) for row in evaluation if row.get(metric, "") != ""]
+            if values:
+                means[metric] = float(np.mean(values))
         grouped[key[:2]].append(base | means)
         rows.append(base | means | {"status": state["status"], "run_id": state["run_id"],
                                     "n_eval": len(evaluation),
@@ -279,7 +298,9 @@ def generate_report(batch):
         row = {"case": case, "algorithm": method, "sweep_value": group[0]["sweep_value"],
                "n_seeds": len(group)}
         for metric in METRICS:
-            values = [seed[metric] for seed in group]
+            values = [seed[metric] for seed in group if metric in seed]
+            if not values:
+                continue
             row[f"{metric}_mean"] = float(np.mean(values))
             row[f"{metric}_sd"] = float(np.std(values, ddof=1)) if len(values) > 1 else ""
         aggregate.append(row)

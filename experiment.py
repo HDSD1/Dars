@@ -1,6 +1,7 @@
 """Plan, run and review Multi-UAV MEC experiments."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 import hashlib
 import os
@@ -64,7 +65,7 @@ def select_attempt(batch, run, skip_completed):
             number += 1
 
 
-def execute(attempt, batch, run, version):
+def execute(attempt, batch, run, version, *, stream_output=True):
     state_path = attempt / "run.json"
     write_json(state_path, {
         "status": "queued", "updated_at": timestamp(), "source": version,
@@ -73,14 +74,16 @@ def execute(attempt, batch, run, version):
     write_json(attempt / "config.resolved.json", run)
     worker_env = os.environ | {"PYTHONIOENCODING": "utf-8"}
     command = [sys.executable, "-u", "-m", "src.dars.records", str(attempt)]
-    print(f"\n{attempt.relative_to(batch)}", flush=True)
+    rel = attempt.relative_to(batch)
+    print(f"\n[START] {rel}", flush=True)
     with (attempt / "train.log").open("w", encoding="utf-8") as log:
         with subprocess.Popen(command, cwd=ROOT, env=worker_env, stdout=subprocess.PIPE,
                               stderr=subprocess.STDOUT, text=True, encoding="utf-8",
                               errors="replace") as worker:
             try:
                 for line in worker.stdout:
-                    print(line, end="", flush=True)
+                    if stream_output:
+                        print(line, end="", flush=True)
                     log.write(line)
                     log.flush()
             except KeyboardInterrupt:
@@ -97,7 +100,10 @@ def execute(attempt, batch, run, version):
         state.update(status="failed", error=f"Worker exited with code {return_code}",
                      updated_at=timestamp())
         write_json(state_path, state)
-    return return_code == 0 and state["status"] == "completed"
+    ok = return_code == 0 and state["status"] == "completed"
+    if not stream_output:
+        print(f"[{'DONE' if ok else 'FAIL'}] {rel}", flush=True)
+    return ok
 
 
 def run_batch(plan, args):
@@ -116,13 +122,29 @@ def run_batch(plan, args):
         batch = root / batch_name
         batch.mkdir()
         write_json(batch / "experiment.json", {"plan": plan, "source": version, "created_at": timestamp()})
-    print(f"BATCH={batch.name}")
+    print(f"BATCH={batch.name}", flush=True)
+    runs = sorted(plan["runs"], key=lambda r: r["seed"]) if getattr(args, "seed_first", False) else plan["runs"]
+    workers = max(1, int(getattr(args, "workers", 1)))
     failed = 0
     try:
-        for run in plan["runs"]:
-            attempt = select_attempt(batch, run, skip_completed=bool(args.resume))
-            if attempt is not None:
-                failed += int(not execute(attempt, batch, run, version))
+        if workers == 1:
+            for run in runs:
+                attempt = select_attempt(batch, run, skip_completed=bool(args.resume))
+                if attempt is not None:
+                    failed += int(not execute(attempt, batch, run, version, stream_output=True))
+        else:
+            tasks = []
+            for run in runs:
+                attempt = select_attempt(batch, run, skip_completed=bool(args.resume))
+                if attempt is not None:
+                    tasks.append((attempt, run))
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                futures = [
+                    pool.submit(execute, attempt, batch, run, version, stream_output=False)
+                    for attempt, run in tasks
+                ]
+                for future in as_completed(futures):
+                    failed += int(not future.result())
     finally:
         generate_index(root)
     if not args.no_report:
@@ -136,6 +158,8 @@ def run_batch(plan, args):
 def add_run_options(parser):
     parser.add_argument("--resume", metavar="BATCH", help="Retry unfinished combinations in this batch")
     parser.add_argument("--no-report", action="store_true", help="Save results and defer rendering figures")
+    parser.add_argument("--workers", type=int, default=1, help="Parallel subprocess workers")
+    parser.add_argument("--seed-first", action="store_true", help="Complete all cases/methods for one seed before the next")
 
 
 def main():
@@ -150,6 +174,7 @@ def main():
     train = commands.add_parser("train", help="Train or evaluate methods with command-line settings")
     train.add_argument("--algo", nargs="+", default=["dars"])
     train.add_argument("--scenario", default="hotspot")
+    train.add_argument("--eval-scenario", help="Evaluate the trained policy on this scenario preset")
     train.add_argument("--episodes", type=int, default=5000)
     train.add_argument("--seed", nargs="+", type=int, default=[42])
     train.add_argument("--eval-episodes", type=int, default=50)
@@ -173,9 +198,11 @@ def main():
             print(f"{resolved['name']}: {len(resolved['runs'])} runs")
             for row in resolved["runs"]:
                 values = row["parameters"]
+                eval_scenario = f" eval_scenario={row['eval_scenario']}" if "eval_scenario" in row else ""
                 print(f"{row['case']:16} {row['algorithm']:22} seed={row['seed']} "
                       f"K={values['K']} M={values['M']} slots={values['SLOT_NUM']} "
-                      f"episodes={row['episodes']} eval={len(row['eval_seeds'])} {row['overrides']}")
+                      f"episodes={row['episodes']} eval={len(row['eval_seeds'])} "
+                      f"scenario={row['scenario']}{eval_scenario} {row['overrides']}")
         if args.command == "train":
             if not 1 <= args.eval_episodes <= 10000:
                 raise ValueError("--eval-episodes must be in [1, 10000]")
@@ -183,6 +210,8 @@ def main():
                     "seeds": args.seed, "episodes": args.episodes,
                     "eval_seeds": list(range(10000, 10000 + args.eval_episodes)),
                     "cases": {"default": list_assignments(args.set)}, "training": list_assignments(args.hparam)}
+            if args.eval_scenario is not None:
+                spec["eval_scenario"] = args.eval_scenario
             return run_batch(resolve_experiment(spec), args)
         if args.command in {"list", "report"}:
             from src.dars.reporting import generate_index, generate_report

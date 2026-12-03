@@ -15,7 +15,7 @@ import numpy as np
 
 from config import (
     K, M, STATE_DIM, ACTION_DIM, ACTION_BOUND,
-    GROUND_LENGTH, GROUND_WIDTH, E_BATTERY_INIT,
+    WCT_POSITIONS, E_BATTERY_INIT,
     V_MAX, T_FLY,
 )
 
@@ -29,12 +29,7 @@ class PriorityGreedyAgent:
         self.a_dim = a_dim
         self.battery_threshold = battery_threshold
         self.top_users = top_users
-        self.wct_positions = np.array([
-            [GROUND_LENGTH / 4, GROUND_WIDTH / 4],
-            [3 * GROUND_LENGTH / 4, GROUND_WIDTH / 4],
-            [GROUND_LENGTH / 4, 3 * GROUND_WIDTH / 4],
-            [3 * GROUND_LENGTH / 4, 3 * GROUND_WIDTH / 4],
-        ], dtype=np.float64)
+        self.wct_positions = WCT_POSITIONS
         self.ou_noise = type('', (), {'reset': lambda s: None})()
         self.buffer = type('', (), {'ready': lambda s, b: False})()
 
@@ -52,6 +47,8 @@ class PriorityGreedyAgent:
         return battery, uav_pos, ue_pos, task, active
 
     def _nearest_wct(self, uav_pos_k):
+        if not len(self.wct_positions):
+            return None
         dists = np.linalg.norm(self.wct_positions - uav_pos_k, axis=1)
         return self.wct_positions[int(np.argmin(dists))]
 
@@ -97,13 +94,12 @@ class PriorityGreedyAgent:
         for k in range(K):
             battery_ratio = battery[k] / E_BATTERY_INIT if E_BATTERY_INIT > 0 else 1.0
             nearest_wct = self._nearest_wct(uav_pos[k])
-            dist_to_wct = float(np.linalg.norm(nearest_wct - uav_pos[k]))
             # Return to WCT before the battery becomes critical. This makes the
             # priority heuristic viable under the hard episode-termination
             # energy constraint used in this project.
-            should_charge = (
+            should_charge = nearest_wct is not None and (
                 battery_ratio <= self.battery_threshold or
-                (battery_ratio <= 0.60 and dist_to_wct > 120.0)
+                (battery_ratio <= 0.60 and np.linalg.norm(nearest_wct - uav_pos[k]) > 120.0)
             )
             if should_charge:
                 target = nearest_wct

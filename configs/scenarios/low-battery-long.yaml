@@ -1,0 +1,12 @@
+environment:
+  use_hotspot: true
+  disable_wct: false
+  random_hotspot_phases: true
+parameters:
+  T_TOTAL: 640.0
+  E_BATTERY_INIT: 26000.0
+  N_WCT: 2
+  P_TH: 180.0
+  P_MAX_WCT: 180.0
+  HOTSPOT_HOT_PROB: 0.9
+  HOTSPOT_COLD_PROB: 0.1

@@ -1,0 +1,3 @@
+agent: dars_local_demand
+parameters: {}
+# Backward-compatible name for the dual-equivariant DARS policy.

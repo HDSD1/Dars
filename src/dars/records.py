@@ -47,6 +47,8 @@ TRAIN_FIELDS = (
 EVAL_FIELDS = (
     "eval_seed", "reward", "delay_s", "rho", "survival_steps", "completed",
     "shield_interventions", "shield_failures",
+    "hotspot_coverage", "energy_efficiency_mb_per_kj", "eta_e", "decision_time_ms",
+    "min_battery_j", "min_battery_ratio",
 )
 
 
@@ -71,8 +73,10 @@ class RunRecorder:
         import numpy as np
         import torch
 
-        self.snapshot["environment"] = {key: getattr(env, key) for key in
-                                        ("use_hotspot", "disable_wct", "use_cvx_alloc")}
+        self.snapshot["environment"].update({key: getattr(env, key) for key in
+                                             ("use_hotspot", "disable_wct", "use_cvx_alloc")})
+        if "eval_environment" in self.snapshot:
+            self.snapshot["eval_environment"]["use_cvx_alloc"] = env.use_cvx_alloc
         write_json(self.snapshot_path, self.snapshot)
         model = getattr(agent, "actor", getattr(agent, "net", None))
         if model is None and getattr(agent, "actors", None):
