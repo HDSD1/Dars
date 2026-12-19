@@ -1,8 +1,46 @@
+# Python & IDE caches
 __pycache__/
 *.py[cod]
+.pytest_cache/
 .vscode/
 No_necesery/
+
+# Experiment output & temporary directories
 results/
-/runs/
+runs/
 tmp/
 output/
+outputs/
+logs/
+checkpoints/
+paper/**/hotspot-sweep*/
+**/seed-*/
+**/attempt-*/
+
+# Experiment weights, logs & generated run records (anywhere in repo)
+*.pth
+*.pt
+*.ckpt
+*.log
+train.csv
+eval.csv
+aggregate.csv
+run.json
+experiment.json
+config.resolved.json
+
+# Experiment result sync & verification reports
+review/SHARED_SYNC_STATUS.md
+review/*.md
+
+# Paper & rebuttal files (managed separately in paper_repo; keep out of code repo)
+paper_repo/
+paper/
+Summary_of_Changes_IOTJ_ChenLu/
+rebuttla/
+
+# Local visualization/post-processing scripts, verification scripts, homework & agent prompt
+tools/
+scripts/
+homework/
+agent.md

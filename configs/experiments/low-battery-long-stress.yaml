@@ -1,0 +1,19 @@
+name: low-battery-long-stress
+scenario: low-battery-long
+eval_scenario: ccw-two-phase-only
+algorithms: [dars, esac_per_cvx, sac_cvx, td3_cvx, maddpg_cvx]
+seeds: [42, 43, 44, 45, 46]
+episodes: 4000
+cases:
+  wct2-26kj-80slot:
+    K: 2
+    M: 30
+    N_WCT: 2
+    P_TH: 180.0
+    P_MAX_WCT: 180.0
+  wct1-center-26kj-80slot:
+    K: 2
+    M: 30
+    N_WCT: 1
+    P_TH: 180.0
+    P_MAX_WCT: 360.0
